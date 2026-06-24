@@ -498,31 +498,21 @@ impl App {
                 let Some(info) = &self.wallet_info else {
                     return Task::none();
                 };
-                let service = info.service.clone();
                 let addr = self.active_address().unwrap_or(info.address);
-                self.loading += 1;
                 self.error_message = None;
                 self.success_message = None;
 
-                Task::perform(
-                    async move {
-                        service.network().faucet(&addr).await?;
-                        Ok(())
-                    },
-                    |r: Result<(), anyhow::Error>| {
-                        Message::FaucetCompleted(r.map_err(|e| e.to_string()))
-                    },
-                )
-            }
-
-            Message::FaucetCompleted(result) => {
-                self.loading = self.loading.saturating_sub(1);
-                match result {
-                    Ok(()) => {
-                        self.success_message = Some("Faucet tokens requested".into());
-                        return self.refresh_dashboard();
+                match info.network_config.network.faucet_url(&addr) {
+                    Some(url) => {
+                        let _ = open::that(&url);
+                        self.success_message = Some(format!(
+                            "Opened the faucet in your browser. Solve the captcha and request tokens for {addr}."
+                        ));
                     }
-                    Err(e) => self.error_message = Some(e),
+                    None => {
+                        self.error_message =
+                            Some("Faucet is only available on testnet and devnet.".into());
+                    }
                 }
                 Task::none()
             }

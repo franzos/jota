@@ -11,7 +11,6 @@ pub use notarize::TESTNET_NOTARIZATION_PACKAGE;
 pub use types::*;
 
 use anyhow::{bail, Context, Result};
-use iota_sdk::graphql_client::faucet::FaucetClient;
 use iota_sdk::graphql_client::Client;
 use iota_sdk::types::Address;
 
@@ -129,27 +128,19 @@ impl NetworkClient {
         Ok(balance.unwrap_or(0))
     }
 
-    /// Request tokens from the faucet (testnet/devnet only).
-    pub async fn faucet(&self, address: &Address) -> Result<()> {
-        match &self.network {
-            Network::Mainnet => bail!("Faucet is not available on mainnet"),
-            Network::Testnet => {
-                FaucetClient::new_testnet()
-                    .request_and_wait(*address)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Faucet request failed: {e}"))?;
-            }
-            Network::Devnet => {
-                FaucetClient::new_devnet()
-                    .request_and_wait(*address)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Faucet request failed: {e}"))?;
-            }
-            Network::Custom => {
-                bail!("Faucet is not available for custom networks. Use --testnet or --devnet.");
-            }
-        }
-        Ok(())
+    /// Web faucet URL with the address pre-filled (testnet/devnet only).
+    ///
+    /// The faucet is captcha-gated (Cloudflare Turnstile), so it has to be opened in a
+    /// browser; see [`Network::faucet_url`].
+    pub fn faucet_url(&self, address: &Address) -> Result<String> {
+        self.network
+            .faucet_url(address)
+            .ok_or_else(|| match self.network {
+                Network::Mainnet => anyhow::anyhow!("Faucet is not available on mainnet"),
+                _ => anyhow::anyhow!(
+                    "Faucet is not available for custom networks. Use --testnet or --devnet."
+                ),
+            })
     }
 
     /// Query all coin type balances for an address.
@@ -329,8 +320,7 @@ mod tests {
     #[test]
     fn rejects_http_on_mainnet_even_with_insecure() {
         let err = validate_node_url("http://evil.com/graphql", true, Network::Mainnet)
-            .err()
-            .expect("should reject HTTP on mainnet");
+            .expect_err("should reject HTTP on mainnet");
         assert!(
             err.to_string()
                 .contains("Refusing to connect over plain HTTP on mainnet"),

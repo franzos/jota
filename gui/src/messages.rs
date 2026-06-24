@@ -64,7 +64,6 @@ pub(crate) enum Message {
     RefreshBalance,
     BalanceUpdated(Result<u64, String>),
     RequestFaucet,
-    FaucetCompleted(Result<(), String>),
     CopyAddress,
     TransactionsLoaded(Result<TransactionPage, String>),
 

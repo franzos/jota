@@ -27,6 +27,42 @@ async fn wait_for_indexer() {
     tokio::time::sleep(Duration::from_secs(3)).await;
 }
 
+/// Fund a freshly created test wallet from a pre-funded source wallet.
+///
+/// The faucet is captcha-gated (Cloudflare Turnstile), so tests can no longer self-fund.
+/// They instead transfer from a pre-funded devnet wallet whose 24-word mnemonic is supplied
+/// via `JOTA_TEST_MNEMONIC`. Returns `false` when unset; the caller should then skip.
+async fn fund(
+    network: &NetworkClient,
+    config: &NetworkConfig,
+    recipient: &iota_sdk::types::Address,
+    amount: u64,
+) -> bool {
+    let Ok(mnemonic) = std::env::var("JOTA_TEST_MNEMONIC") else {
+        eprintln!("skipping: set JOTA_TEST_MNEMONIC to a funded devnet wallet to run this test");
+        return false;
+    };
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    let funder = Wallet::recover_from_mnemonic(
+        dir.path().join("funder.wallet"),
+        b"funder",
+        &mnemonic,
+        config.clone(),
+    )
+    .expect("failed to recover funder wallet");
+    network
+        .send_iota(
+            &funder.signer().unwrap(),
+            funder.address(),
+            *recipient,
+            amount,
+        )
+        .await
+        .expect("funding transfer failed");
+    wait_for_indexer().await;
+    true
+}
+
 #[tokio::test]
 #[ignore]
 async fn testnet_query_balance() {
@@ -66,36 +102,6 @@ async fn testnet_query_transactions_empty() {
 
 #[tokio::test]
 #[ignore]
-async fn devnet_faucet_and_balance() {
-    let dir = tempfile::tempdir().expect("failed to create temp dir");
-    let path = dir.path().join("faucet-test.wallet");
-    let password = b"integration-test";
-    let config = devnet_config();
-
-    let network = NetworkClient::new(&config, false).expect("failed to create devnet client");
-    let wallet = Wallet::create_new(path, password, config).expect("failed to create wallet");
-
-    // Request faucet tokens
-    network
-        .faucet(wallet.address())
-        .await
-        .expect("faucet request failed");
-
-    wait_for_indexer().await;
-
-    // Balance should now be non-zero
-    let balance = network
-        .balance(wallet.address())
-        .await
-        .expect("failed to query balance after faucet");
-    assert!(
-        balance > 0,
-        "balance should be > 0 after faucet, got {balance}"
-    );
-}
-
-#[tokio::test]
-#[ignore]
 async fn devnet_send_iota() {
     let sender_dir = tempfile::tempdir().expect("failed to create temp dir");
     let recipient_dir = tempfile::tempdir().expect("failed to create temp dir");
@@ -107,14 +113,12 @@ async fn devnet_send_iota() {
     let network = NetworkClient::new(&config, false).expect("failed to create devnet client");
     let sender = Wallet::create_new(sender_path, password, config.clone())
         .expect("failed to create sender wallet");
-    let recipient = Wallet::create_new(recipient_path, password, config)
+    let recipient = Wallet::create_new(recipient_path, password, config.clone())
         .expect("failed to create recipient wallet");
 
-    // Fund the sender via faucet
-    network
-        .faucet(sender.address())
-        .await
-        .expect("faucet request failed");
+    if !fund(&network, &config, sender.address(), 1_000_000_000).await {
+        return;
+    }
 
     // Send 0.1 IOTA (100_000_000 nanos)
     let amount = 100_000_000u64;
@@ -255,21 +259,18 @@ async fn devnet_send_to_self() {
     let config = devnet_config();
 
     let network = NetworkClient::new(&config, false).expect("failed to create devnet client");
-    let wallet = Wallet::create_new(path, password, config).expect("failed to create wallet");
+    let wallet =
+        Wallet::create_new(path, password, config.clone()).expect("failed to create wallet");
 
-    // Fund via faucet
-    network
-        .faucet(wallet.address())
-        .await
-        .expect("faucet request failed");
-
-    wait_for_indexer().await;
+    if !fund(&network, &config, wallet.address(), 1_000_000_000).await {
+        return;
+    }
 
     let balance_before = network
         .balance(wallet.address())
         .await
         .expect("failed to query balance before self-send");
-    assert!(balance_before > 0, "balance should be > 0 after faucet");
+    assert!(balance_before > 0, "balance should be > 0 after funding");
 
     // Send to self
     let send_amount = 100_000_000u64; // 0.1 IOTA
@@ -314,52 +315,6 @@ async fn devnet_send_to_self() {
 
 #[tokio::test]
 #[ignore]
-async fn devnet_faucet_twice() {
-    let dir = tempfile::tempdir().expect("failed to create temp dir");
-    let path = dir.path().join("faucet-twice.wallet");
-    let password = b"integration-test";
-    let config = devnet_config();
-
-    let network = NetworkClient::new(&config, false).expect("failed to create devnet client");
-    let wallet = Wallet::create_new(path, password, config).expect("failed to create wallet");
-
-    // First faucet request
-    network
-        .faucet(wallet.address())
-        .await
-        .expect("first faucet request failed");
-
-    wait_for_indexer().await;
-
-    let balance_after_first = network
-        .balance(wallet.address())
-        .await
-        .expect("failed to query balance after first faucet");
-    assert!(
-        balance_after_first > 0,
-        "balance should be > 0 after first faucet"
-    );
-
-    // Second faucet request
-    network
-        .faucet(wallet.address())
-        .await
-        .expect("second faucet request failed");
-
-    wait_for_indexer().await;
-
-    let balance_after_second = network
-        .balance(wallet.address())
-        .await
-        .expect("failed to query balance after second faucet");
-    assert!(
-        balance_after_second > balance_after_first,
-        "balance should increase after second faucet, first={balance_after_first} second={balance_after_second}"
-    );
-}
-
-#[tokio::test]
-#[ignore]
 async fn devnet_transaction_history_after_send() {
     let sender_dir = tempfile::tempdir().expect("failed to create temp dir");
     let recipient_dir = tempfile::tempdir().expect("failed to create temp dir");
@@ -371,14 +326,12 @@ async fn devnet_transaction_history_after_send() {
     let network = NetworkClient::new(&config, false).expect("failed to create devnet client");
     let sender = Wallet::create_new(sender_path, password, config.clone())
         .expect("failed to create sender wallet");
-    let recipient = Wallet::create_new(recipient_path, password, config)
+    let recipient = Wallet::create_new(recipient_path, password, config.clone())
         .expect("failed to create recipient wallet");
 
-    // Fund sender
-    network
-        .faucet(sender.address())
-        .await
-        .expect("faucet request failed");
+    if !fund(&network, &config, sender.address(), 1_000_000_000).await {
+        return;
+    }
 
     // Send some IOTA
     let amount = 100_000_000u64;

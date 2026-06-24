@@ -354,17 +354,18 @@ impl Command {
             }
 
             Command::Faucet => {
-                service.faucet().await?;
+                let url = service.faucet_url()?;
                 let addr = service.address().to_string();
                 if json_output {
                     Ok(serde_json::json!({
                         "status": "ok",
                         "address": addr,
+                        "faucet_url": url,
                     })
                     .to_string())
                 } else {
                     Ok(format!(
-                        "Faucet tokens requested for {addr}. It may take a moment to arrive."
+                        "Open {url} in your browser, solve the captcha, and request tokens for {addr}."
                     ))
                 }
             }

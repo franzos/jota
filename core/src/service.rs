@@ -100,8 +100,9 @@ impl WalletService {
             .await?)
     }
 
-    pub async fn faucet(&self) -> Result<()> {
-        Ok(self.network.faucet(self.signer.address()).await?)
+    /// Browser faucet URL with the wallet address pre-filled (the faucet is captcha-gated).
+    pub fn faucet_url(&self) -> Result<String> {
+        Ok(self.network.faucet_url(self.signer.address())?)
     }
 
     pub async fn get_stakes(&self) -> Result<Vec<StakedIotaSummary>> {

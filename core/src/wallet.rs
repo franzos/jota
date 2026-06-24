@@ -100,6 +100,21 @@ impl std::fmt::Display for Network {
     }
 }
 
+impl Network {
+    /// Web faucet URL with the address pre-filled, or `None` where no faucet exists.
+    ///
+    /// The faucet is a Cloudflare Turnstile (captcha) gated page, so funding has to
+    /// happen in a browser; the SPA reads the `address` query param to pre-fill the field.
+    pub fn faucet_url(&self, address: &Address) -> Option<String> {
+        let host = match self {
+            Network::Testnet => "faucet.testnet.iota.cafe",
+            Network::Devnet => "faucet.devnet.iota.cafe",
+            Network::Mainnet | Network::Custom => return None,
+        };
+        Some(format!("https://{host}/?address={address}"))
+    }
+}
+
 /// Generate a new 24-word BIP-39 mnemonic.
 fn generate_mnemonic() -> anyhow::Result<Zeroizing<String>> {
     let mnemonic = bip39::Mnemonic::generate(24).context("Failed to generate mnemonic")?;
@@ -424,6 +439,21 @@ impl Drop for Wallet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faucet_url_per_network() {
+        let addr = Address::ZERO;
+        assert_eq!(
+            Network::Testnet.faucet_url(&addr).as_deref(),
+            Some(format!("https://faucet.testnet.iota.cafe/?address={addr}").as_str())
+        );
+        assert_eq!(
+            Network::Devnet.faucet_url(&addr).as_deref(),
+            Some(format!("https://faucet.devnet.iota.cafe/?address={addr}").as_str())
+        );
+        assert_eq!(Network::Mainnet.faucet_url(&addr), None);
+        assert_eq!(Network::Custom.faucet_url(&addr), None);
+    }
 
     #[test]
     fn create_new_wallet() {

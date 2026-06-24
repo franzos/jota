@@ -1,3 +1,8 @@
+## [Unreleased]
+
+### Changed
+- Faucet now opens the browser-based testnet/devnet faucet with your address pre-filled (the faucet is captcha-gated and can no longer be called directly)
+
 ## [0.2.6] - 2026-04-02
 
 ### Changed
