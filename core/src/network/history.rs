@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result};
-use iota_sdk::graphql_client::pagination::{Direction, PaginationFilter};
-use iota_sdk::graphql_client::query_types::TransactionsFilter;
-use iota_sdk::types::{Digest, Transaction};
+use base64ct::{Base64, Encoding};
+use iota_sdk::graphql_client::TransactionDataEffects;
+use iota_sdk::types::{Address, Digest, SenderSignedTransaction, Transaction, TransactionEffects};
 
 use super::transfer::{extract_transfer_amount, extract_transfer_recipient};
 use super::types::{
@@ -24,20 +24,8 @@ impl NetworkClient {
         filter: TransactionFilter,
     ) -> Result<Vec<TransactionSummary>> {
         let (sent, recv) = futures::try_join!(
-            self.query_transactions(
-                TransactionsFilter {
-                    sign_address: Some(*address),
-                    ..Default::default()
-                },
-                TransactionDirection::Out,
-            ),
-            self.query_transactions(
-                TransactionsFilter {
-                    recv_address: Some(*address),
-                    ..Default::default()
-                },
-                TransactionDirection::In,
-            ),
+            self.query_transactions(address, TransactionDirection::Out),
+            self.query_transactions(address, TransactionDirection::In),
         )?;
 
         // Merge: sent takes priority (a tx you signed is "out" even if you also received change)
@@ -70,22 +58,98 @@ impl NetworkClient {
 
     async fn query_transactions(
         &self,
-        filter: TransactionsFilter,
+        address: &Address,
         direction: TransactionDirection,
     ) -> Result<Vec<TransactionSummary>> {
-        let page = self
-            .client
-            .transactions_data_effects(Some(filter), PaginationFilter::default())
-            .await
-            .context("Failed to query transactions")?;
-
-        let summaries = page
-            .data()
+        let (data, _has_prev, _cursor) = self.query_tx_page(address, direction, 50, None).await?;
+        Ok(data
             .iter()
             .map(|item| transaction_summary_from_graphql(item, direction))
-            .collect();
+            .collect())
+    }
 
-        Ok(summaries)
+    /// Fetch one page of transactions via raw GraphQL.
+    ///
+    /// The published SDK's typed filter still sends `signAddress`, which the testnet
+    /// schema renamed to `sentAddress`, so we issue the query directly with the current
+    /// field names and BCS-decode the nodes into the SDK's `TransactionDataEffects`.
+    /// Returns the decoded page, whether an older page exists, and the backward cursor.
+    async fn query_tx_page(
+        &self,
+        address: &Address,
+        direction: TransactionDirection,
+        last: u32,
+        before: Option<&str>,
+    ) -> Result<(Vec<TransactionDataEffects>, bool, Option<String>)> {
+        let field = match direction {
+            TransactionDirection::Out => "sentAddress",
+            TransactionDirection::In => "recvAddress",
+        };
+        let query = serde_json::json!({
+            "query": format!(
+                "query($addr: IotaAddress!, $last: Int!, $before: String) {{ \
+                    transactionBlocks(last: $last, before: $before, filter: {{ {field}: $addr }}) {{ \
+                        pageInfo {{ hasPreviousPage startCursor }} \
+                        nodes {{ bcs effects {{ bcs }} }} \
+                    }} \
+                }}"
+            ),
+            "variables": {
+                "addr": address.to_string(),
+                "last": last,
+                "before": before,
+            }
+        });
+
+        let data = self
+            .execute_query(query, "Failed to query transactions")
+            .await?;
+        let conn = data
+            .get("transactionBlocks")
+            .context("Missing transactionBlocks in response")?;
+
+        let page_info = conn.get("pageInfo");
+        let has_prev = page_info
+            .and_then(|p| p.get("hasPreviousPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let start_cursor = page_info
+            .and_then(|p| p.get("startCursor"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let nodes = conn
+            .get("nodes")
+            .and_then(|n| n.as_array())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let tx_b64 = node
+                .get("bcs")
+                .and_then(|v| v.as_str())
+                .context("Transaction node missing bcs")?;
+            let eff_b64 = node
+                .get("effects")
+                .and_then(|e| e.get("bcs"))
+                .and_then(|v| v.as_str())
+                .context("Transaction node missing effects bcs")?;
+
+            let tx_bytes =
+                Base64::decode_vec(tx_b64).map_err(|e| anyhow::anyhow!("Invalid tx bcs: {e}"))?;
+            let eff_bytes = Base64::decode_vec(eff_b64)
+                .map_err(|e| anyhow::anyhow!("Invalid effects bcs: {e}"))?;
+            let signed: SenderSignedTransaction = bcs::from_bytes(&tx_bytes)?;
+            let effects: TransactionEffects = bcs::from_bytes(&eff_bytes)?;
+
+            out.push(TransactionDataEffects {
+                tx: signed.0,
+                effects,
+            });
+        }
+
+        Ok((out, has_prev, start_cursor))
     }
 
     /// Sync transactions for the given address into the local cache.
@@ -123,24 +187,8 @@ impl NetworkClient {
         let min_epoch = sync_min_epoch(current_epoch, lookback_epochs, last_synced_epoch);
 
         let (sent, recv) = futures::try_join!(
-            self.fetch_paginated(
-                TransactionsFilter {
-                    sign_address: Some(*address),
-                    ..Default::default()
-                },
-                TransactionDirection::Out,
-                &known,
-                min_epoch,
-            ),
-            self.fetch_paginated(
-                TransactionsFilter {
-                    recv_address: Some(*address),
-                    ..Default::default()
-                },
-                TransactionDirection::In,
-                &known,
-                min_epoch,
-            ),
+            self.fetch_paginated(address, TransactionDirection::Out, &known, min_epoch),
+            self.fetch_paginated(address, TransactionDirection::In, &known, min_epoch),
         )?;
 
         // Phase 3: write results atomically (all-or-nothing)
@@ -154,7 +202,7 @@ impl NetworkClient {
     /// until we hit known digests or pass the minimum epoch.
     async fn fetch_paginated(
         &self,
-        filter: TransactionsFilter,
+        address: &Address,
         direction: TransactionDirection,
         known: &HashSet<String>,
         min_epoch: u64,
@@ -163,25 +211,16 @@ impl NetworkClient {
         let mut cursor: Option<String> = None;
 
         loop {
-            let pagination = PaginationFilter {
-                direction: Direction::Backward,
-                cursor: cursor.clone(),
-                limit: Some(50),
-            };
+            let (data, has_prev, start_cursor) = self
+                .query_tx_page(address, direction, 50, cursor.as_deref())
+                .await?;
 
-            let page = self
-                .client
-                .transactions_data_effects(Some(filter.clone()), pagination)
-                .await
-                .context("Failed to query transactions")?;
-
-            let data = page.data();
             if data.is_empty() {
                 break;
             }
 
             let mut hit_boundary = false;
-            for item in data {
+            for item in &data {
                 let digest = item.tx.transaction.digest().to_string();
                 let epoch = item.effects.epoch();
 
@@ -200,11 +239,10 @@ impl NetworkClient {
                 all.push(transaction_summary_from_graphql(item, direction));
             }
 
-            let info = page.page_info();
-            if hit_boundary || !info.has_previous_page {
+            if hit_boundary || !has_prev {
                 break;
             }
-            cursor = info.start_cursor.clone();
+            cursor = start_cursor;
         }
 
         Ok(all)
