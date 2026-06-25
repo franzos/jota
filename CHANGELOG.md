@@ -5,6 +5,7 @@
 
 ### Fixed
 - Transaction history failing with "Failed to query transactions" after the testnet GraphQL schema renamed a filter field
+- Wallets created before 0.2.6 failing to open with "unsupported wallet format version"; legacy files now load and migrate on save
 
 ## [0.2.6] - 2026-04-02
 

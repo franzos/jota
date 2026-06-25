@@ -1,6 +1,7 @@
 /// Encrypted wallet file persistence.
 ///
 /// File format: version (4 bytes, LE u32) || salt (32 bytes) || nonce (12 bytes) || ciphertext
+/// Legacy format (pre-version-header): salt (32 bytes) || nonce (12 bytes) || ciphertext
 /// Key derivation: Argon2id from password + salt (params determined by version)
 /// Encryption: AES-256-GCM
 use aes_gcm::aead::{Aead, KeyInit};
@@ -14,6 +15,12 @@ const VERSION_LEN: usize = 4;
 const SALT_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
+
+/// Legacy (headerless) files begin with a random 32-byte salt, so their first 4 bytes
+/// read as a large, effectively random `u32`. Real format versions are small and
+/// sequential, so a small leading value is treated as a genuine (possibly unsupported)
+/// version, while a large one means a pre-version-header file.
+const MAX_PLAUSIBLE_VERSION: u32 = 255;
 
 /// KDF parameters for a given format version.
 struct KdfParams {
@@ -93,25 +100,51 @@ pub fn encrypt(plaintext: &[u8], password: &[u8]) -> Result<Vec<u8>, WalletFileE
 }
 
 /// Decrypt data produced by `encrypt`. Expects version || salt || nonce || ciphertext.
+///
+/// Falls back to the legacy headerless layout (salt || nonce || ciphertext) written by
+/// wallets created before the version header was introduced, so older files stay
+/// readable. Such files migrate to the current format on the next save.
 /// Returns `Zeroizing<Vec<u8>>` so the plaintext is automatically zeroized on drop.
 pub fn decrypt(data: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>, WalletFileError> {
-    let min_len = VERSION_LEN + SALT_LEN + NONCE_LEN + 1;
-    if data.len() < min_len {
-        return Err(WalletFileError::FileTooShort);
+    // Current format: a recognized version header precedes the salt.
+    if data.len() > VERSION_LEN + SALT_LEN + NONCE_LEN {
+        let version = u32::from_le_bytes(
+            data[..VERSION_LEN]
+                .try_into()
+                .map_err(|_| WalletFileError::FileTooShort)?,
+        );
+        match kdf_params_for_version(version) {
+            Ok(kdf) => return decrypt_body(&data[VERSION_LEN..], &kdf, password),
+            // A small leading value is a genuine but unsupported version; report it.
+            // A large one is a legacy headerless file, handled below.
+            Err(e) if version <= MAX_PLAUSIBLE_VERSION => return Err(e),
+            Err(_) => {}
+        }
     }
 
-    let version = u32::from_le_bytes(
-        data[..VERSION_LEN]
-            .try_into()
-            .map_err(|_| WalletFileError::FileTooShort)?,
-    );
-    let kdf = kdf_params_for_version(version)?;
+    // Legacy format (no version header) used the same KDF params as version 1.
+    if data.len() > SALT_LEN + NONCE_LEN {
+        let kdf = kdf_params_for_version(1)?;
+        return decrypt_body(data, &kdf, password);
+    }
 
-    let salt = &data[VERSION_LEN..VERSION_LEN + SALT_LEN];
-    let nonce_bytes = &data[VERSION_LEN + SALT_LEN..VERSION_LEN + SALT_LEN + NONCE_LEN];
-    let ciphertext = &data[VERSION_LEN + SALT_LEN + NONCE_LEN..];
+    Err(WalletFileError::FileTooShort)
+}
 
-    let mut key = derive_key(password, salt, &kdf)?;
+/// Decrypt a `salt(32) || nonce(12) || ciphertext` body with the given KDF params.
+fn decrypt_body(
+    body: &[u8],
+    kdf: &KdfParams,
+    password: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, WalletFileError> {
+    if body.len() < SALT_LEN + NONCE_LEN + 1 {
+        return Err(WalletFileError::FileTooShort);
+    }
+    let salt = &body[..SALT_LEN];
+    let nonce_bytes = &body[SALT_LEN..SALT_LEN + NONCE_LEN];
+    let ciphertext = &body[SALT_LEN + NONCE_LEN..];
+
+    let mut key = derive_key(password, salt, kdf)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| WalletFileError::DecryptionFailed)?;
     key.zeroize();
 
@@ -239,6 +272,43 @@ mod tests {
         match result.unwrap_err() {
             WalletFileError::FileTooShort => {}
             other => panic!("expected FileTooShort, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn reads_legacy_headerless_file() {
+        // The legacy (pre-version-header) layout is exactly the current one minus the
+        // 4-byte header, and used the same KDF params, so stripping the header yields a
+        // valid legacy blob.
+        let plaintext = b"old wallet mnemonic words";
+        let password = b"legacy-password";
+
+        let current = encrypt(plaintext, password).unwrap();
+        let legacy = &current[VERSION_LEN..];
+
+        let decrypted = decrypt(legacy, password).unwrap();
+        assert_eq!(plaintext.as_slice(), decrypted.as_slice());
+    }
+
+    #[test]
+    fn legacy_file_wrong_password_fails() {
+        let current = encrypt(b"data", b"right").unwrap();
+        let legacy = &current[VERSION_LEN..];
+        match decrypt(legacy, b"wrong").unwrap_err() {
+            WalletFileError::DecryptionFailed => {}
+            other => panic!("expected DecryptionFailed, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn unsupported_small_version_reported() {
+        // A small leading version we don't support must be reported, not silently
+        // treated as a legacy file.
+        let mut data = vec![0u8; VERSION_LEN + SALT_LEN + NONCE_LEN + 1];
+        data[..VERSION_LEN].copy_from_slice(&2u32.to_le_bytes());
+        match decrypt(&data, b"pw").unwrap_err() {
+            WalletFileError::UnsupportedVersion(2) => {}
+            other => panic!("expected UnsupportedVersion(2), got: {other}"),
         }
     }
 
