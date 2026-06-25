@@ -1,11 +1,11 @@
-## [Unreleased]
+## [0.2.7] - 2026-06-25
 
 ### Changed
-- Faucet now opens the browser-based testnet/devnet faucet with your address pre-filled (the faucet is captcha-gated and can no longer be called directly)
+- Faucet now opens the captcha-gated testnet/devnet faucet page in your browser
 
 ### Fixed
-- Transaction history failing with "Failed to query transactions" after the testnet GraphQL schema renamed a filter field
-- Wallets created before 0.2.6 failing to open with "unsupported wallet format version"; legacy files now load and migrate on save
+- Transaction history failing after a testnet GraphQL schema change
+- Wallets created before 0.2.6 failing to open
 
 ## [0.2.6] - 2026-04-02
 
