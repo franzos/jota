@@ -1,3 +1,8 @@
+## [0.2.9] - 2026-12-29
+
+### Fixed
+- Release packages missing for 0.2.8 (deb, rpm, AppImage, DMG)
+
 ## [0.2.8] - 2026-12-29
 
 ### Changed
