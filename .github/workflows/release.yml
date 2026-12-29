@@ -32,7 +32,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libudev-dev libgtk-3-dev
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package
         run: |
@@ -132,10 +132,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libudev-dev libgtk-3-dev
 
       - name: Install cargo-deb
-        run: cargo install cargo-deb
+        run: cargo install --locked cargo-deb
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Build deb package
         run: cargo deb -p jota --no-build
@@ -157,10 +157,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libudev-dev libgtk-3-dev
 
       - name: Install cargo-generate-rpm
-        run: cargo install cargo-generate-rpm
+        run: cargo install --locked cargo-generate-rpm
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Build rpm package
         run: cargo generate-rpm -p cli

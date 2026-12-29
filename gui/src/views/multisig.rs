@@ -1,12 +1,10 @@
-use base64ct::Encoding;
-
 use crate::helpers::truncate_str;
 use crate::messages::Message;
 use crate::{styles, App, MUTED};
 use iced::widget::{button, column, container, row, scrollable, table, text, text_input, Space};
 use iced::{Element, Fill, Font, Length};
 use jota_core::display::format_balance;
-use jota_core::multisig::ProposalStatus;
+use jota_core::multisig::{ProposalStatus, MIXED_COMMITTEE};
 
 /// Pre-formatted row data for the multisig addresses table.
 #[derive(Clone)]
@@ -29,12 +27,12 @@ struct ProposalRow {
     status_color: iced::Color,
 }
 
-fn scheme_name(key: &jota_core::MultisigMemberPublicKey) -> &'static str {
-    use jota_core::MultisigMemberPublicKey;
+fn scheme_name(key: &jota_core::PublicKey) -> &'static str {
+    use jota_core::PublicKey;
     match key {
-        MultisigMemberPublicKey::Ed25519(_) => "Ed25519",
-        MultisigMemberPublicKey::Secp256k1(_) => "Secp256k1",
-        MultisigMemberPublicKey::Secp256r1(_) => "Secp256r1",
+        PublicKey::Ed25519(_) => "Ed25519",
+        PublicKey::Secp256k1(_) => "Secp256k1",
+        PublicKey::Secp256r1(_) => "Secp256r1",
         _ => "Unknown",
     }
 }
@@ -200,11 +198,15 @@ impl App {
                             index: i,
                             name: config.name.clone(),
                             address_short: truncate_str(&address, 10, 8),
-                            threshold: format!(
-                                "{}/{}",
-                                config.committee.threshold(),
-                                config.committee.members().len()
-                            ),
+                            threshold: if config.committee.is_mixed_ed25519() {
+                                "all".to_string()
+                            } else {
+                                format!(
+                                    "{}/{}",
+                                    config.committee.threshold(),
+                                    config.committee.members().len()
+                                )
+                            },
                             members: format!("{}", config.committee.members().len()),
                         }
                     })
@@ -474,6 +476,10 @@ impl App {
             detail = detail.push(text(member_text).size(12));
         }
 
+        if config.committee.is_mixed_ed25519() {
+            detail = detail.push(text(MIXED_COMMITTEE).size(12).color(styles::WARNING));
+        }
+
         detail = detail.push(Space::new().height(8));
 
         // Actions
@@ -650,6 +656,10 @@ impl App {
                         .size(12)
                         .color(color),
                 );
+            }
+
+            if proposal.status == ProposalStatus::Pending {
+                detail = detail.push(text(config.still_needed(proposal)).size(12).color(MUTED));
             }
         }
 
@@ -911,7 +921,7 @@ impl App {
                                 ]
                                 .spacing(8),
                                 column![
-                                    text("Public key (base64)").size(11).color(MUTED),
+                                    text("Ed25519 public key (base64)").size(11).color(MUTED),
                                     text_input(
                                         "paste their base64 public key here",
                                         &member.public_key
@@ -922,25 +932,6 @@ impl App {
                                     .size(13),
                                 ]
                                 .spacing(4),
-                                row![
-                                    column![
-                                        text("Scheme (for 33-byte keys)").size(11).color(MUTED),
-                                        text_input("secp256k1", &member.scheme)
-                                            .on_input(move |v| {
-                                                Message::MultisigCreateMemberSchemeChanged(idx, v)
-                                            })
-                                            .size(13),
-                                    ]
-                                    .spacing(4)
-                                    .width(Length::Fixed(200.0)),
-                                    text(
-                                        "32b = Ed25519, 33b = Secp256k1 (type 'r1' for Secp256r1)"
-                                    )
-                                    .size(11)
-                                    .color(MUTED),
-                                ]
-                                .spacing(8)
-                                .align_y(iced::Alignment::End),
                             ]
                             .spacing(8),
                         )
@@ -1024,25 +1015,9 @@ impl App {
                 // Remote members
                 for (i, m) in self.multisig_create_members.iter().enumerate() {
                     let w: u8 = m.weight.parse().unwrap_or(1);
-                    let key_len = base64ct::Base64::decode_vec(m.public_key.trim())
-                        .map(|b| b.len())
-                        .unwrap_or(0);
-                    let scheme = match key_len {
-                        32 => "Ed25519",
-                        33 => {
-                            if m.scheme.to_lowercase() == "secp256r1"
-                                || m.scheme.to_lowercase() == "r1"
-                            {
-                                "Secp256r1"
-                            } else {
-                                "Secp256k1"
-                            }
-                        }
-                        _ => "Unknown",
-                    };
                     detail = detail.push(
                         text(format!(
-                            "{}. {}  ·  weight: {}  ·  {scheme}",
+                            "{}. {}  ·  weight: {}  ·  Ed25519",
                             i + 2,
                             m.label,
                             w,

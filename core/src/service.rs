@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use iota_sdk::types::{Address, Digest, ObjectId};
+use futures::{stream, StreamExt};
+use iota_sdk::types::{Address, ObjectId, TransactionDigest};
 
 use base64ct::{Base64, Encoding};
 use iota_sdk::types::Transaction;
@@ -15,6 +16,9 @@ use crate::recipient::{Recipient, ResolvedRecipient};
 use crate::signer::{SignedMessage, Signer};
 
 const COIN_META_CACHE_LIMIT: usize = 256;
+
+/// The public endpoints reject more than 15 concurrent connections per IP.
+const METADATA_LOOKUPS: usize = 8;
 
 pub struct WalletService {
     network: NetworkClient,
@@ -147,7 +151,10 @@ impl WalletService {
             .await?)
     }
 
-    pub async fn transaction_details(&self, digest: &Digest) -> Result<TransactionDetailsSummary> {
+    pub async fn transaction_details(
+        &self,
+        digest: &TransactionDigest,
+    ) -> Result<TransactionDetailsSummary> {
         Ok(self.network.transaction_details(digest).await?)
     }
 
@@ -274,6 +281,20 @@ impl WalletService {
         Ok(meta)
     }
 
+    /// On-chain metadata for the tokens in `balances`, without those that have none.
+    pub async fn token_metadata(&self, balances: &[TokenBalance]) -> Vec<CoinMeta> {
+        let lookups: Vec<_> = balances
+            .iter()
+            .filter(|b| b.coin_type != "0x2::iota::IOTA")
+            .map(|b| self.resolve_coin_type(&b.coin_type))
+            .collect();
+        stream::iter(lookups)
+            .buffered(METADATA_LOOKUPS)
+            .filter_map(|meta| async { meta.ok() })
+            .collect()
+            .await
+    }
+
     /// Send a non-IOTA token to a recipient. Amount must be > 0; use
     /// `sweep_all_token` to transfer the entire balance.
     pub async fn send_token(
@@ -364,5 +385,168 @@ impl WalletService {
             .await?;
 
         Ok((result, total))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::test_server::{serve, Reply, Step};
+    use crate::signer::SoftwareSigner;
+    use crate::wallet::Network;
+    use iota_sdk::crypto::ed25519::Ed25519PrivateKey;
+    use iota_sdk::types::{
+        GasPayment, ObjectDigest, ObjectReference, ProgrammableTransaction, TransactionExpiration,
+        TransactionKind, TransactionV1, Version,
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    fn service(url: &str) -> WalletService {
+        let network = NetworkClient::new_custom(url, true).unwrap();
+        let signer = SoftwareSigner::new(Arc::new(Ed25519PrivateKey::random()));
+        WalletService::new(network, Arc::new(signer))
+    }
+
+    #[tokio::test]
+    async fn outdated_client_is_named_by_queries_and_builds() {
+        let service = service(&serve(|_| Reply::outdated_client()).await);
+        let expected = "This version of jota is too old for this network. Update jota.";
+
+        let balance = service.balance().await.unwrap_err();
+        assert_eq!(balance.to_string(), expected);
+        let raw_query = service.get_stakes().await.unwrap_err();
+        assert_eq!(raw_query.to_string(), expected);
+        let build = service.send(Address::ZERO, 1).await.err().unwrap();
+        assert_eq!(build.to_string(), expected);
+    }
+
+    fn unsigned_transfer(sender: Address) -> Transaction {
+        Transaction::V1(TransactionV1 {
+            kind: TransactionKind::Programmable(ProgrammableTransaction {
+                inputs: vec![],
+                commands: vec![],
+            }),
+            sender,
+            gas_payment: GasPayment {
+                objects: vec![ObjectReference::new(
+                    ObjectId::ZERO,
+                    Version::from(1),
+                    ObjectDigest::new([0; 32]),
+                )],
+                owner: sender,
+                price: 1000,
+                budget: 1000,
+            },
+            expiration: TransactionExpiration::None,
+        })
+    }
+
+    #[tokio::test]
+    async fn every_submission_error_is_an_unknown_outcome() {
+        let hang = || Reply {
+            delay: Duration::from_secs(60),
+            ..Reply::json(json!({}))
+        };
+        let bad_gateway = || Reply {
+            status: 502,
+            ..Reply::json(json!({}))
+        };
+        let graphql_error = || Reply::json(json!({ "errors": [{ "message": "indexing failed" }] }));
+        let causes = ["request error", "502", "indexing failed", "newer IOTA SDK"];
+        let replies = [hang, bad_gateway, graphql_error, Reply::outdated_client];
+
+        for (cause, reply) in causes.into_iter().zip(replies) {
+            let signer = SoftwareSigner::new(Arc::new(Ed25519PrivateKey::random()));
+            let tx = unsigned_transfer(*signer.address());
+            let digest = tx.digest();
+            let url = serve(move |request| match Step::of(request) {
+                Step::Submit => reply(),
+                step => step.succeed(digest),
+            })
+            .await;
+            let network =
+                NetworkClient::connect(&url, Network::Custom, Duration::from_millis(500)).unwrap();
+            let service = WalletService::new(network, Arc::new(signer));
+
+            let tx = Base64::encode_string(&bcs::to_bytes(&tx).unwrap());
+            let err = service.sign_and_execute_raw(&tx).await.err().unwrap();
+            let text = err.to_string();
+            assert!(
+                text.starts_with(&format!(
+                    "Transaction {digest} was submitted, but its outcome is unknown: "
+                )),
+                "{text}"
+            );
+            assert!(text.contains(cause), "{text}");
+            assert!(
+                text.ends_with(". Check it in the explorer before sending again."),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transaction_without_gas_is_not_submitted() {
+        let signer = SoftwareSigner::new(Arc::new(Ed25519PrivateKey::random()));
+        let Transaction::V1(mut tx) = unsigned_transfer(*signer.address()) else {
+            unreachable!()
+        };
+        tx.gas_payment.objects.clear();
+        let url = serve(|request| panic!("unexpected request {request}")).await;
+        let network = NetworkClient::new_custom(&url, true).unwrap();
+        let service = WalletService::new(network, Arc::new(signer));
+
+        let tx = Base64::encode_string(&bcs::to_bytes(&Transaction::V1(tx)).unwrap());
+        let err = service.sign_and_execute_raw(&tx).await.err().unwrap();
+        assert!(
+            matches!(err, WalletError::InsufficientBalance(_)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_wait_does_not_change_the_result() {
+        let signer = SoftwareSigner::new(Arc::new(Ed25519PrivateKey::random()));
+        let tx = unsigned_transfer(*signer.address());
+        let digest = tx.digest();
+        let waited = Arc::new(AtomicBool::new(false));
+        let seen = waited.clone();
+        let url = serve(move |request| match Step::of(request) {
+            Step::Finality => {
+                seen.store(true, Ordering::Relaxed);
+                Reply {
+                    status: 502,
+                    ..Reply::json(json!({}))
+                }
+            }
+            step => step.succeed(digest),
+        })
+        .await;
+        let network = NetworkClient::new_custom(&url, true).unwrap();
+        let service = WalletService::new(network, Arc::new(signer));
+
+        let tx = Base64::encode_string(&bcs::to_bytes(&tx).unwrap());
+        let result = service.sign_and_execute_raw(&tx).await.unwrap();
+        assert_eq!(result.digest, digest.to_string());
+        assert_eq!(result.net_gas_usage, 1200);
+        assert!(waited.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn other_errors_keep_their_context_and_cause() {
+        let service = service(
+            &serve(|_| Reply {
+                status: 502,
+                ..Reply::json(json!({}))
+            })
+            .await,
+        );
+        let WalletError::Other(balance) = service.balance().await.unwrap_err() else {
+            panic!("expected WalletError::Other");
+        };
+        assert_eq!(balance.to_string(), "Failed to query balance");
+        assert!(format!("{balance:#}").contains("502"), "{balance:#}");
     }
 }

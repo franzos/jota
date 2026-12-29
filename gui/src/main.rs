@@ -36,7 +36,6 @@ struct MultisigMemberForm {
     label: String,
     public_key: String,
     weight: String,
-    scheme: String, // "ed25519", "secp256k1", "secp256r1" — auto-detected from key length
 }
 
 // IOTA Explorer dark-mode palette (iota2.darkmode)

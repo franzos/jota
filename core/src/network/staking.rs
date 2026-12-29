@@ -1,9 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use iota_sdk::transaction_builder::TransactionBuilder;
 use iota_sdk::types::{Address, ObjectId};
 
 use super::types::{StakeStatus, StakedIotaSummary, TransferResult, ValidatorSummary};
 use super::NetworkClient;
+use crate::error::sdk_error;
 use crate::signer::Signer;
 
 /// Extract a string field from a JSON value and parse it via `FromStr`.
@@ -35,7 +36,7 @@ impl NetworkClient {
         let tx = builder
             .finish()
             .await
-            .context("Failed to build stake transaction")?;
+            .map_err(|e| sdk_error(e, "Failed to build stake transaction"))?;
         self.sign_and_execute(&tx, signer).await
     }
 
@@ -51,46 +52,24 @@ impl NetworkClient {
         let tx = builder
             .finish()
             .await
-            .context("Failed to build unstake transaction")?;
+            .map_err(|e| sdk_error(e, "Failed to build unstake transaction"))?;
         self.sign_and_execute(&tx, signer).await
     }
 
     /// Query all StakedIota objects owned by the given address, including
     /// estimated rewards computed by the network.
     pub async fn get_stakes(&self, address: &Address) -> Result<Vec<StakedIotaSummary>> {
-        let query = serde_json::json!({
-            "query": r#"query ($owner: IotaAddress!) {
-                address(address: $owner) {
-                    stakedIotas {
-                        nodes {
-                            address
-                            stakeStatus
-                            activatedEpoch { epochId }
-                            poolId
-                            principal
-                            estimatedReward
-                        }
-                    }
-                }
-            }"#,
-            "variables": {
-                "owner": address.to_string()
-            }
-        });
-
-        let data = self
-            .execute_query(query, "Failed to query staked objects")
+        let nodes = self
+            .query_all_nodes(
+                address,
+                "stakedIotas",
+                "address stakeStatus activatedEpoch { epochId } poolId principal estimatedReward",
+                "Failed to query staked objects",
+            )
             .await?;
-        let nodes = data
-            .get("address")
-            .and_then(|a| a.get("stakedIotas"))
-            .and_then(|s| s.get("nodes"))
-            .and_then(|n| n.as_array())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
 
         let mut stakes = Vec::new();
-        for node in nodes {
+        for node in &nodes {
             let object_id = json_object_id(node, "address");
             let pool_id = json_object_id(node, "poolId");
             let principal = json_str_field::<u64>(node, "principal").unwrap_or(0);

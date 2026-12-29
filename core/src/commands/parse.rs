@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use iota_sdk::types::{Digest, ObjectId};
+use iota_sdk::types::{ObjectId, TransactionDigest};
 
 use super::{Command, ContactSubcommand, MultisigSubcommand};
 use crate::display;
@@ -100,7 +100,7 @@ impl Command {
                     anyhow::anyhow!("Missing transaction digest. Usage: show_transfer <digest>")
                 })?;
 
-                let digest = Digest::from_base58(digest_str)
+                let digest = TransactionDigest::from_base58(digest_str)
                     .with_context(|| format!("Invalid transaction digest '{digest_str}'"))?;
 
                 Ok(Command::ShowTransfer { digest })

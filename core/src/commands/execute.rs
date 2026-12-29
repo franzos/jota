@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use base64ct::{Base64, Encoding};
-use iota_sdk::types::MultisigMemberPublicKey;
+use iota_sdk::types::PublicKey;
 
 use super::help::help_text;
 use super::{Command, ContactSubcommand, MultisigSubcommand};
@@ -11,7 +11,10 @@ use crate::multisig::formats::{
     MemberEntry, MultisigFile, ProposalFile, SignatureEntry, SignatureFile,
 };
 use crate::multisig::store::MultisigStore;
-use crate::multisig::{CollectedSignature, ProposalStatus, TransactionProposal};
+use crate::multisig::{
+    update_proposal_status, CollectedSignature, MultisigConfig, ProposalStatus,
+    TransactionProposal, MIXED_COMMITTEE,
+};
 use crate::network::NetworkClient;
 use crate::recipient::ResolvedRecipient;
 use crate::service::WalletService;
@@ -297,15 +300,7 @@ impl Command {
 
             Command::Tokens => {
                 let balances = service.get_token_balances().await?;
-
-                // Fetch metadata for non-IOTA tokens
-                let futs: Vec<_> = balances
-                    .iter()
-                    .filter(|b| b.coin_type != "0x2::iota::IOTA")
-                    .map(|b| service.resolve_coin_type(&b.coin_type))
-                    .collect();
-                let results = futures::future::join_all(futs).await;
-                let meta: Vec<_> = results.into_iter().filter_map(|r| r.ok()).collect();
+                let meta = service.token_metadata(&balances).await;
 
                 if json_output {
                     let json_balances: Vec<serde_json::Value> = balances
@@ -666,8 +661,13 @@ impl Command {
                                     .iter()
                                     .map(|m| m.weight() as u16)
                                     .sum();
+                                let mixed = if c.committee.is_mixed_ed25519() {
+                                    ", mixed key types: every member has to sign"
+                                } else {
+                                    ""
+                                };
                                 out.push_str(&format!(
-                                    "  {:<20} {} ({}/{} weight, {} members)\n",
+                                    "  {:<20} {} ({}/{} weight, {} members{mixed})\n",
                                     c.name, addr, threshold, total_weight, n_members,
                                 ));
                             }
@@ -678,8 +678,10 @@ impl Command {
                     MultisigSubcommand::Show { name } => {
                         let config = store.load_config(name)?;
                         let addr = config.address();
-                        let balance = service.network().balance(&addr).await.unwrap_or(0);
-                        let balance_str = display::format_balance(balance);
+                        let balance_str = match service.network().balance(&addr).await {
+                            Ok(balance) => display::format_balance(balance),
+                            Err(e) => format!("unknown ({e})"),
+                        };
 
                         let total_weight: u16 = config
                             .committee
@@ -705,6 +707,9 @@ impl Command {
                                 format_scheme(member.public_key()),
                                 me_marker,
                             ));
+                        }
+                        if config.committee.is_mixed_ed25519() {
+                            out.push_str(&format!("\n{MIXED_COMMITTEE}"));
                         }
                         Ok(out.trim_end().to_string())
                     }
@@ -764,6 +769,9 @@ impl Command {
                             config.committee.threshold(),
                             config.committee.members().len(),
                         ));
+                        if config.committee.is_mixed_ed25519() {
+                            out.push_str(&format!("\n\nWarning: {MIXED_COMMITTEE}"));
+                        }
                         Ok(out)
                     }
 
@@ -891,10 +899,7 @@ impl Command {
                                 signature: member_sig,
                                 signed_at: now,
                             });
-                            crate::multisig::update_proposal_status(
-                                &config.committee,
-                                &mut proposal,
-                            );
+                            update_proposal_status(&config.committee, &mut proposal);
                         }
 
                         store.save_proposal(&proposal)?;
@@ -965,18 +970,14 @@ impl Command {
                             out.push_str("\nThreshold met! Submit with: multisig submit ");
                             out.push_str(short_id);
                         } else {
-                            let needed = threshold.saturating_sub(collected_weight);
-                            out.push_str(&format!(
-                                "\nNeed {} more weight to meet threshold.",
-                                needed
-                            ));
+                            out.push_str(&format!("\n{}", config.still_needed(&proposal)));
                         }
 
                         Ok(out)
                     }
 
                     MultisigSubcommand::Proposals { name } => {
-                        let proposals = match name {
+                        let mut proposals = match name {
                             Some(n) => {
                                 let config = store.load_config(n)?;
                                 store.list_proposals_for(&config.address().to_string())?
@@ -992,7 +993,11 @@ impl Command {
                                 "ID", "Multisig", "Action", "Status"
                             );
                             let configs = store.list_configs()?;
-                            for p in &proposals {
+                            for p in &mut proposals {
+                                let config = MultisigConfig::find(&configs, p);
+                                if let Some(config) = config {
+                                    update_proposal_status(&config.committee, p);
+                                }
                                 let short_id = &p.tx_digest[..8.min(p.tx_digest.len())];
                                 let desc = crate::multisig::describe_transaction(&p.tx_bytes).ok();
                                 let action = match &desc {
@@ -1028,21 +1033,14 @@ impl Command {
                                     ProposalStatus::Stale { .. } => "stale",
                                     ProposalStatus::Cancelled => "cancelled",
                                 };
-                                let ms_name = configs
-                                    .iter()
-                                    .find(|c| {
-                                        c.address().to_string().to_lowercase()
-                                            == p.multisig_address.to_lowercase()
-                                    })
-                                    .map(|c| c.name.clone())
-                                    .unwrap_or_else(|| {
-                                        let addr = &p.multisig_address;
-                                        if addr.len() > 10 {
-                                            format!("{}...", &addr[..10])
-                                        } else {
-                                            addr.to_string()
-                                        }
-                                    });
+                                let ms_name = config.map(|c| c.name.clone()).unwrap_or_else(|| {
+                                    let addr = &p.multisig_address;
+                                    if addr.len() > 10 {
+                                        format!("{}...", &addr[..10])
+                                    } else {
+                                        addr.to_string()
+                                    }
+                                });
                                 out.push_str(&format!(
                                     "{:<10} {:<20} {:<30} {:<10}\n",
                                     short_id, ms_name, action, status,
@@ -1053,15 +1051,14 @@ impl Command {
                     }
 
                     MultisigSubcommand::Proposal { id } => {
-                        let proposal = store.find_proposal_by_prefix(id)?;
+                        let mut proposal = store.find_proposal_by_prefix(id)?;
+                        let configs = store.list_configs()?;
+                        let config = MultisigConfig::find(&configs, &proposal);
+                        if let Some(config) = config {
+                            update_proposal_status(&config.committee, &mut proposal);
+                        }
                         let short_id = &proposal.tx_digest[..8.min(proposal.tx_digest.len())];
                         let desc = crate::multisig::describe_transaction(&proposal.tx_bytes).ok();
-
-                        // Find config for this address
-                        let config = store.list_configs()?.into_iter().find(|c| {
-                            c.address().to_string().to_lowercase()
-                                == proposal.multisig_address.to_lowercase()
-                        });
 
                         let mut out = format!(
                             "Proposal: {}\nDigest:   {}\nFrom:     {}\n",
@@ -1104,7 +1101,7 @@ impl Command {
                             status, proposal.proposer,
                         ));
 
-                        if let Some(config) = &config {
+                        if let Some(config) = config {
                             let collected_weight: u16 = proposal
                                 .signatures
                                 .iter()
@@ -1140,6 +1137,9 @@ impl Command {
                                     me_str,
                                 ));
                             }
+                            if proposal.status == ProposalStatus::Pending {
+                                out.push_str(&format!("\n{}", config.still_needed(&proposal)));
+                            }
                         }
 
                         Ok(out.trim_end().to_string())
@@ -1155,21 +1155,9 @@ impl Command {
 
                     MultisigSubcommand::AddSig { id, file } => {
                         let mut proposal = store.find_proposal_by_prefix(id)?;
-
-                        // Find the config for this proposal's multisig address
-                        let config = store
-                            .list_configs()?
-                            .into_iter()
-                            .find(|c| {
-                                c.address().to_string().to_lowercase()
-                                    == proposal.multisig_address.to_lowercase()
-                            })
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "No multisig config found for address {}",
-                                    proposal.multisig_address
-                                )
-                            })?;
+                        let configs = store.list_configs()?;
+                        let config = config_of(&configs, &proposal)?;
+                        update_proposal_status(&config.committee, &mut proposal);
 
                         let json = std::fs::read_to_string(file)
                             .context("Failed to read signature file")?;
@@ -1204,10 +1192,7 @@ impl Command {
                                 signed_at: now,
                             });
 
-                            crate::multisig::update_proposal_status(
-                                &config.committee,
-                                &mut proposal,
-                            );
+                            update_proposal_status(&config.committee, &mut proposal);
                             store.save_proposal(&proposal)?;
 
                             // Find label
@@ -1228,6 +1213,8 @@ impl Command {
                                     &proposal.tx_digest[..8.min(proposal.tx_digest.len())];
                                 out.push_str("Threshold met! Submit with: multisig submit ");
                                 out.push_str(short_id);
+                            } else {
+                                out.push_str(&config.still_needed(&proposal));
                             }
 
                             Ok(out)
@@ -1251,6 +1238,8 @@ impl Command {
                                     &proposal.tx_digest[..8.min(proposal.tx_digest.len())];
                                 out.push_str("Threshold met! Submit with: multisig submit ");
                                 out.push_str(short_id);
+                            } else {
+                                out.push_str(&config.still_needed(&proposal));
                             }
                             Ok(out)
                         } else {
@@ -1260,20 +1249,8 @@ impl Command {
 
                     MultisigSubcommand::Submit { id } => {
                         let mut proposal = store.find_proposal_by_prefix(id)?;
-
-                        let config = store
-                            .list_configs()?
-                            .into_iter()
-                            .find(|c| {
-                                c.address().to_string().to_lowercase()
-                                    == proposal.multisig_address.to_lowercase()
-                            })
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "No multisig config found for address {}",
-                                    proposal.multisig_address
-                                )
-                            })?;
+                        let configs = store.list_configs()?;
+                        let config = config_of(&configs, &proposal)?;
 
                         // Check status
                         match &proposal.status {
@@ -1287,22 +1264,20 @@ impl Command {
                             _ => {}
                         }
 
-                        // Check expiration
-                        if let Some(expires_at) = proposal.expires_at {
-                            let now = timestamp_now();
-                            if now > expires_at {
-                                bail!("Proposal has expired.");
-                            }
-                        }
-
                         let result = crate::multisig::aggregate_and_submit(
                             service.network(),
-                            &config.committee,
+                            config,
                             &mut proposal,
                         )
-                        .await?;
-
-                        store.save_proposal(&proposal)?;
+                        .await;
+                        let saved = store.save_proposal(&proposal);
+                        let result = result?;
+                        saved.with_context(|| {
+                            format!(
+                                "Transaction {} was executed, but the proposal couldn't be saved",
+                                result.digest
+                            )
+                        })?;
 
                         Ok(format!(
                             "Transaction submitted!\n  Digest: {}\n  Status: {}",
@@ -1423,12 +1398,24 @@ impl Command {
     }
 }
 
+fn config_of<'a>(
+    configs: &'a [MultisigConfig],
+    proposal: &TransactionProposal,
+) -> Result<&'a MultisigConfig> {
+    MultisigConfig::find(configs, proposal).with_context(|| {
+        format!(
+            "No multisig config found for address {}",
+            proposal.multisig_address
+        )
+    })
+}
+
 /// Human-readable label for a multisig member's key scheme.
-fn format_scheme(pk: &MultisigMemberPublicKey) -> &'static str {
+fn format_scheme(pk: &PublicKey) -> &'static str {
     match pk {
-        MultisigMemberPublicKey::Ed25519(_) => "ed25519",
-        MultisigMemberPublicKey::Secp256k1(_) => "secp256k1",
-        MultisigMemberPublicKey::Secp256r1(_) => "secp256r1",
+        PublicKey::Ed25519(_) => "ed25519",
+        PublicKey::Secp256k1(_) => "secp256k1",
+        PublicKey::Secp256r1(_) => "secp256r1",
         _ => "unknown",
     }
 }

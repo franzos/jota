@@ -1,4 +1,5 @@
 (use-modules (gnu packages commencement)
+             (gnu packages compression)
              (gnu packages pkg-config)
              (gnu packages freedesktop)
              (gnu packages xdisorg)
@@ -11,8 +12,8 @@
              (gnu packages tls))
 
 (packages->manifest
- (list rust-1.88
-       (list rust-1.88 "cargo")
+ (list rust-1.98
+       (list rust-1.98 "cargo")
        gcc-toolchain
        pkg-config
        wayland
@@ -23,4 +24,5 @@
        node
        gtk+
        glib
+       xz
        openssl))

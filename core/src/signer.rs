@@ -146,7 +146,7 @@ mod tests {
     use super::*;
 
     fn test_signer() -> SoftwareSigner {
-        let private_key = Ed25519PrivateKey::generate(rand_core::OsRng);
+        let private_key = Ed25519PrivateKey::random();
         SoftwareSigner::new(Arc::new(private_key))
     }
 

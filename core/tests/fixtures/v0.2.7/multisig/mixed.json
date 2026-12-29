@@ -1,0 +1,39 @@
+{
+  "name": "mixed",
+  "committee": {
+    "members": [
+      {
+        "public_key": {
+          "scheme": "ed25519",
+          "public_key": "YH73yZ/qsOzGzPCFx1DfbRurceMmA6aTvMZYmYers+Q="
+        },
+        "weight": 1
+      },
+      {
+        "public_key": {
+          "scheme": "secp256k1",
+          "public_key": "A0Ynea1KrTlRRhR1GnEIXy8Q4celk+TgMO+1uHIc5VsL"
+        },
+        "weight": 1
+      },
+      {
+        "public_key": {
+          "scheme": "secp256r1",
+          "public_key": "ArBRTEwTVA8jl/VHGfMzLn7zjkKtncCLceZgzha56I0J"
+        },
+        "weight": 1
+      }
+    ],
+    "threshold": 2
+  },
+  "labels": [
+    "Me",
+    "Dave",
+    "Erin"
+  ],
+  "network": "testnet",
+  "my_key": {
+    "scheme": "ed25519",
+    "public_key": "YH73yZ/qsOzGzPCFx1DfbRurceMmA6aTvMZYmYers+Q="
+  }
+}

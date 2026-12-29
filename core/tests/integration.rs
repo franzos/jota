@@ -6,6 +6,7 @@ use jota_core::network::{
     NetworkClient, TransactionDirection, TransactionFilter, TransactionSummary,
 };
 use jota_core::wallet::{Network, NetworkConfig, Wallet};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn testnet_config() -> NetworkConfig {
@@ -245,9 +246,8 @@ async fn devnet_send_insufficient_balance() {
         )
         .await;
 
-    assert!(result.is_err(), "sending with no balance should fail");
-    let err = result.err().expect("already checked is_err").to_string();
-    eprintln!("Expected error for insufficient balance: {err}");
+    let err = result.err().expect("sending with no balance should fail");
+    assert_eq!(err.to_string(), "No IOTA to pay for gas.");
 }
 
 #[tokio::test]
@@ -377,6 +377,239 @@ async fn testnet_balance_known_address() {
         .expect("failed to query balance of zero address");
     eprintln!("zero address balance on testnet: {balance} nanos");
     // No specific balance assertion — we just verify the RPC call works
+}
+
+/// Run a raw GraphQL query.
+async fn query(network: &NetworkClient, query: &str) -> serde_json::Value {
+    let serde_json::Value::Object(request) = serde_json::json!({ "query": query }) else {
+        unreachable!()
+    };
+    network
+        .client()
+        .run_query_from_json(request)
+        .await
+        .expect("raw query failed")
+}
+
+/// The account's transactions carry a Move authenticator instead of a plain signature.
+#[tokio::test]
+#[ignore]
+async fn testnet_history_of_smart_account() {
+    let network = NetworkClient::new(&testnet_config(), false).unwrap();
+    let account = "0x98c5de99c30ea8c8324247d2115de7050a8d246d2ab2739b01a83cfc3cce8853"
+        .parse()
+        .unwrap();
+    let txs = network
+        .transactions(&account, TransactionFilter::All)
+        .await
+        .expect("failed to query history");
+    assert!(!txs.is_empty());
+}
+
+#[tokio::test]
+#[ignore]
+async fn devnet_history_with_claim_account() {
+    let network = NetworkClient::new(&devnet_config(), false).unwrap();
+    let data = query(
+        &network,
+        "{ transactionBlocks(last: 5, filter: { kind: CLAIM_ACCOUNT }) { nodes { digest sender { address } } } }",
+    )
+    .await;
+    let claims = data["transactionBlocks"]["nodes"].as_array().unwrap();
+    assert!(!claims.is_empty(), "no CLAIM_ACCOUNT transaction on devnet");
+
+    // Busy accounts have the claim on an older page.
+    let mut shown = 0;
+    for claim in claims {
+        let sender = claim["sender"]["address"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let txs = network
+            .transactions(&sender, TransactionFilter::Out)
+            .await
+            .expect("failed to query history");
+        shown += txs
+            .iter()
+            .filter(|tx| Some(tx.digest.as_str()) == claim["digest"].as_str())
+            .count();
+    }
+    assert!(
+        shown > 0,
+        "none of the claims is on its account's newest page"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn testnet_build_token_transfer_from_several_coins() {
+    let network = NetworkClient::new(&testnet_config(), false).unwrap();
+    let sender = iota_sdk::types::Address::ZERO;
+    let recipient = iota_sdk::types::Address::new([7; 32]);
+    let token = network
+        .get_token_balances(&sender)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| {
+            (2..=50).contains(&t.coin_object_count)
+                && t.total_balance > 1
+                && !t.coin_type.ends_with("::iota::IOTA")
+        })
+        .expect("0x0 holds no token in several coins");
+    eprintln!("{} in {} coins", token.coin_type, token.coin_object_count);
+
+    for amount in [0, u64::try_from(token.total_balance / 2).unwrap()] {
+        let tx = network
+            .build_token_transfer(&sender, recipient, &token.coin_type, amount)
+            .await
+            .unwrap_or_else(|e| panic!("build with amount {amount}: {e:#}"));
+        let dry_run = network.client().dry_run_transaction(&tx).await.unwrap();
+        assert_eq!(dry_run.error, None, "amount {amount}");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn testnet_objects_of_a_transfer_with_many_coins() {
+    let network = NetworkClient::new(&testnet_config(), false).unwrap();
+    let mut builder =
+        iota_sdk::transaction_builder::TransactionBuilder::new(iota_sdk::types::Address::ZERO)
+            .with_client(network.client());
+    builder.send_iota(iota_sdk::types::Address::new([7; 32]), 1_000_000_000u64);
+    let tx = builder.finish().await.expect("build failed");
+    let coins = tx.as_opt_v1().unwrap().gas_payment.objects.len();
+    assert!(coins >= 16, "0x0 only has {coins} coins, need at least 16");
+
+    let dry_run = network.client().dry_run_transaction(&tx).await.unwrap();
+    assert_eq!(dry_run.error, None);
+    let objects = network
+        .fetch_input_objects(&tx)
+        .await
+        .expect("object lookup failed");
+    assert_eq!(objects.len(), coins);
+}
+
+#[tokio::test]
+#[ignore]
+async fn testnet_metadata_of_many_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet =
+        Wallet::create_new(dir.path().join("w.wallet"), b"password", testnet_config()).unwrap();
+    let network = NetworkClient::new(&testnet_config(), false).unwrap();
+    let service = jota_core::WalletService::new(network, Arc::new(wallet.signer().unwrap()));
+
+    let balances = service
+        .network()
+        .get_token_balances(&iota_sdk::types::Address::ZERO)
+        .await
+        .unwrap();
+    assert!(
+        balances.len() > 15,
+        "0x0 only has {} tokens",
+        balances.len()
+    );
+    let shown: Vec<_> = service
+        .token_metadata(&balances)
+        .await
+        .into_iter()
+        .map(|m| (m.coin_type, m.symbol, u64::from(m.decimals)))
+        .collect();
+
+    let mut expected = Vec::new();
+    for balance in &balances {
+        let data = query(
+            service.network(),
+            &format!(
+                "{{ coinMetadata(coinType: \"{}\") {{ symbol decimals }} }}",
+                balance.coin_type
+            ),
+        )
+        .await;
+        let meta = &data["coinMetadata"];
+        if !meta.is_null() {
+            expected.push((
+                balance.coin_type.clone(),
+                meta["symbol"].as_str().unwrap_or_default().to_string(),
+                meta["decimals"].as_u64().unwrap_or(0),
+            ));
+        }
+    }
+    eprintln!(
+        "{} of {} tokens have metadata",
+        expected.len(),
+        balances.len()
+    );
+    assert!(!expected.is_empty());
+    assert_eq!(shown, expected);
+}
+
+/// Count the nodes of a connection of `address`, page by page.
+async fn count_nodes(network: &NetworkClient, address: &str, connection: &str) -> usize {
+    let mut count = 0;
+    let mut after = String::from("null");
+    loop {
+        let data = query(
+            network,
+            &format!(
+                "{{ address(address: \"{address}\") {{ {connection}(first: 25, after: {after}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ __typename }} }} }} }}"
+            ),
+        )
+        .await;
+        let page = &data["address"][connection];
+        count += page["nodes"].as_array().map_or(0, Vec::len);
+        if page["pageInfo"]["hasNextPage"] != true {
+            return count;
+        }
+        after = page["pageInfo"]["endCursor"].to_string();
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn testnet_all_tokens() {
+    let network = NetworkClient::new(&testnet_config(), false).unwrap();
+    let zero = iota_sdk::types::Address::ZERO;
+    let expected = count_nodes(&network, &zero.to_string(), "balances").await;
+    assert!(expected > 50, "0x0 only has {expected} tokens");
+    let tokens = network.get_token_balances(&zero).await.unwrap();
+    assert_eq!(tokens.len(), expected);
+}
+
+/// Read-only.
+#[tokio::test]
+#[ignore]
+async fn mainnet_all_stakes() {
+    let config = NetworkConfig {
+        network: Network::Mainnet,
+        custom_url: None,
+    };
+    let network = NetworkClient::new(&config, false).unwrap();
+    let data = query(
+        &network,
+        "{ objects(first: 50, filter: { type: \"0x3::staking_pool::StakedIota\" }) { nodes { owner { ... on AddressOwner { owner { address } } } } } }",
+    )
+    .await;
+    let mut owners: Vec<&str> = data["objects"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|node| node["owner"]["owner"]["address"].as_str())
+        .collect();
+    owners.sort_unstable();
+    owners.dedup();
+
+    for owner in owners {
+        let expected = count_nodes(&network, owner, "stakedIotas").await;
+        if expected > 50 {
+            eprintln!("{owner} has {expected} stakes");
+            let stakes = network.get_stakes(&owner.parse().unwrap()).await.unwrap();
+            assert_eq!(stakes.len(), expected);
+            return;
+        }
+    }
+    panic!("no owner with more than 50 stakes among these objects");
 }
 
 /// Test that sending 0 IOTA is rejected at the command parsing level.

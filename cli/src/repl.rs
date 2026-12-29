@@ -495,11 +495,9 @@ async fn run_multisig_create_wizard(
     service: &WalletService,
 ) -> Result<String> {
     use base64ct::{Base64, Encoding};
-    use iota_sdk::types::{
-        Ed25519PublicKey, MultisigCommittee, MultisigMember, MultisigMemberPublicKey,
-    };
+    use iota_sdk::types::{Ed25519PublicKey, MultisigCommittee, MultisigMember, PublicKey};
     use jota_core::multisig::formats::{MemberEntry, MultisigFile};
-    use jota_core::multisig::{MultisigConfig, MultisigStore};
+    use jota_core::multisig::{MultisigConfig, MultisigStore, ED25519_ONLY};
     use std::io::Write;
 
     jota_core::validate_wallet_name(name)?;
@@ -508,7 +506,7 @@ async fn run_multisig_create_wizard(
 
     // Get local signer info
     let pk_bytes = service.signer().public_key_bytes()?;
-    let local_pk = MultisigMemberPublicKey::Ed25519(Ed25519PublicKey::new(
+    let local_pk = PublicKey::Ed25519(Ed25519PublicKey::new(
         pk_bytes
             .as_slice()
             .try_into()
@@ -599,7 +597,7 @@ async fn run_multisig_create_wizard(
             println!("  Label cannot be empty.");
         };
 
-        let pk: MultisigMemberPublicKey = loop {
+        let pk: PublicKey = loop {
             print!("  Public key (base64): ");
             std::io::stdout().flush()?;
             let mut input = String::new();
@@ -607,33 +605,13 @@ async fn run_multisig_create_wizard(
             let input = input.trim();
             match Base64::decode_vec(input) {
                 Ok(bytes) if bytes.len() == 32 => {
-                    break MultisigMemberPublicKey::Ed25519(Ed25519PublicKey::new(
-                        bytes.try_into().unwrap(),
-                    ));
+                    break PublicKey::Ed25519(Ed25519PublicKey::new(bytes.try_into().unwrap()));
                 }
-                Ok(bytes) if bytes.len() == 33 => {
-                    // Could be secp256k1 or secp256r1 — ask scheme
-                    print!("  Key scheme [secp256k1/secp256r1]: ");
-                    std::io::stdout().flush()?;
-                    let mut scheme_input = String::new();
-                    std::io::stdin().read_line(&mut scheme_input)?;
-                    let scheme = scheme_input.trim().to_lowercase();
-                    match scheme.as_str() {
-                        "secp256k1" | "k1" => {
-                            break MultisigMemberPublicKey::Secp256k1(
-                                iota_sdk::types::Secp256k1PublicKey::new(bytes.try_into().unwrap()),
-                            );
-                        }
-                        "secp256r1" | "r1" => {
-                            break MultisigMemberPublicKey::Secp256r1(
-                                iota_sdk::types::Secp256r1PublicKey::new(bytes.try_into().unwrap()),
-                            );
-                        }
-                        _ => println!("  Unknown scheme. Enter 'secp256k1' or 'secp256r1'."),
-                    }
-                }
+                Ok(bytes) if bytes.len() == 33 => println!("  {ED25519_ONLY}"),
                 _ => {
-                    println!("  Invalid public key. Provide a base64-encoded key (32 bytes for ed25519, 33 bytes for secp256k1/r1).");
+                    println!(
+                        "  Invalid public key. Provide a base64-encoded Ed25519 key (32 bytes)."
+                    );
                 }
             }
         };
@@ -657,12 +635,8 @@ async fn run_multisig_create_wizard(
         labels.push(label);
     }
 
-    let committee = MultisigCommittee::new(members, threshold);
-    if !committee.is_valid() {
-        anyhow::bail!(
-            "Invalid committee: check that total weight >= threshold and no duplicate keys."
-        );
-    }
+    let committee = MultisigCommittee::new(members, threshold)
+        .map_err(|e| anyhow::anyhow!("Invalid committee: {e}."))?;
 
     let addr = committee.derive_address();
     let total_weight: u16 = committee.members().iter().map(|m| m.weight() as u16).sum();

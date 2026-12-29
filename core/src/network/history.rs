@@ -1,17 +1,16 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result};
-use base64ct::{Base64, Encoding};
-use iota_sdk::graphql_client::TransactionDataEffects;
-use iota_sdk::types::{Address, Digest, SenderSignedTransaction, Transaction, TransactionEffects};
+use iota_sdk::types::{Address, TransactionDigest};
 
 use super::transfer::{extract_transfer_amount, extract_transfer_recipient};
 use super::types::{
-    transaction_summary_from_graphql, TransactionDetailsSummary, TransactionDirection,
+    transaction_summary_from_node, TransactionDetailsSummary, TransactionDirection,
     TransactionFilter, TransactionSummary,
 };
 use super::NetworkClient;
 use crate::cache::TransactionCache;
+use crate::error::sdk_error;
 
 impl NetworkClient {
     /// Query recent transactions involving the given address.
@@ -61,26 +60,22 @@ impl NetworkClient {
         address: &Address,
         direction: TransactionDirection,
     ) -> Result<Vec<TransactionSummary>> {
-        let (data, _has_prev, _cursor) = self.query_tx_page(address, direction, 50, None).await?;
-        Ok(data
-            .iter()
-            .map(|item| transaction_summary_from_graphql(item, direction))
-            .collect())
+        let (page, _has_prev, _cursor) = self.query_tx_page(address, direction, 50, None).await?;
+        Ok(page)
     }
 
-    /// Fetch one page of transactions via raw GraphQL.
+    /// Fetch one page of transactions.
     ///
-    /// The published SDK's typed filter still sends `signAddress`, which the testnet
-    /// schema renamed to `sentAddress`, so we issue the query directly with the current
-    /// field names and BCS-decode the nodes into the SDK's `TransactionDataEffects`.
-    /// Returns the decoded page, whether an older page exists, and the backward cursor.
+    /// Reads GraphQL fields instead of the SDK's decoded types, so a transaction kind the
+    /// SDK doesn't know can't fail the page.
+    /// Returns the page, whether an older page exists, and the backward cursor.
     async fn query_tx_page(
         &self,
         address: &Address,
         direction: TransactionDirection,
         last: u32,
         before: Option<&str>,
-    ) -> Result<(Vec<TransactionDataEffects>, bool, Option<String>)> {
+    ) -> Result<(Vec<TransactionSummary>, bool, Option<String>)> {
         let field = match direction {
             TransactionDirection::Out => "sentAddress",
             TransactionDirection::In => "recvAddress",
@@ -90,7 +85,18 @@ impl NetworkClient {
                 "query($addr: IotaAddress!, $last: Int!, $before: String) {{ \
                     transactionBlocks(last: $last, before: $before, filter: {{ {field}: $addr }}) {{ \
                         pageInfo {{ hasPreviousPage startCursor }} \
-                        nodes {{ bcs effects {{ bcs }} }} \
+                        nodes {{ \
+                            digest \
+                            sender {{ address }} \
+                            bcs \
+                            effects {{ \
+                                epoch {{ epochId }} \
+                                lamportVersion \
+                                gasEffects {{ gasSummary {{ \
+                                    computationCost storageCost storageRebate \
+                                }} }} \
+                            }} \
+                        }} \
                     }} \
                 }}"
             ),
@@ -124,32 +130,12 @@ impl NetworkClient {
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
 
-        let mut out = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            let tx_b64 = node
-                .get("bcs")
-                .and_then(|v| v.as_str())
-                .context("Transaction node missing bcs")?;
-            let eff_b64 = node
-                .get("effects")
-                .and_then(|e| e.get("bcs"))
-                .and_then(|v| v.as_str())
-                .context("Transaction node missing effects bcs")?;
+        let page = nodes
+            .iter()
+            .map(|node| transaction_summary_from_node(node, direction))
+            .collect::<Result<_>>()?;
 
-            let tx_bytes =
-                Base64::decode_vec(tx_b64).map_err(|e| anyhow::anyhow!("Invalid tx bcs: {e}"))?;
-            let eff_bytes = Base64::decode_vec(eff_b64)
-                .map_err(|e| anyhow::anyhow!("Invalid effects bcs: {e}"))?;
-            let signed: SenderSignedTransaction = bcs::from_bytes(&tx_bytes)?;
-            let effects: TransactionEffects = bcs::from_bytes(&eff_bytes)?;
-
-            out.push(TransactionDataEffects {
-                tx: signed.0,
-                effects,
-            });
-        }
-
-        Ok((out, has_prev, start_cursor))
+        Ok((page, has_prev, start_cursor))
     }
 
     /// Sync transactions for the given address into the local cache.
@@ -178,9 +164,9 @@ impl NetworkClient {
         // Phase 2: fetch from network (async — no cache held)
         let current_epoch = self
             .client
-            .epoch(None)
+            .epoch()
             .await
-            .context("Failed to query current epoch")?
+            .map_err(|e| sdk_error(e, "Failed to query current epoch"))?
             .context("No epoch data available")?
             .epoch_id;
 
@@ -220,23 +206,20 @@ impl NetworkClient {
             }
 
             let mut hit_boundary = false;
-            for item in &data {
-                let digest = item.tx.transaction.digest().to_string();
-                let epoch = item.effects.epoch();
-
+            for tx in data {
                 // Skip items outside the lookback window
-                if epoch < min_epoch {
+                if tx.epoch < min_epoch {
                     hit_boundary = true;
                     continue;
                 }
 
                 // Skip already-known transactions (dedup only — don't stop
                 // pagination, since the lookback window may have widened).
-                if known.contains(&digest) {
+                if known.contains(&tx.digest) {
                     continue;
                 }
 
-                all.push(transaction_summary_from_graphql(item, direction));
+                all.push(tx);
             }
 
             if hit_boundary || !has_prev {
@@ -249,34 +232,31 @@ impl NetworkClient {
     }
 
     /// Look up a transaction by its digest, returning data and effects.
-    pub async fn transaction_details(&self, digest: &Digest) -> Result<TransactionDetailsSummary> {
+    pub async fn transaction_details(
+        &self,
+        digest: &TransactionDigest,
+    ) -> Result<TransactionDetailsSummary> {
         let data_effects = self
             .client
             .transaction_data_effects(*digest)
             .await
-            .context("Failed to query transaction")?
+            .map_err(|e| sdk_error(e, "Failed to query transaction"))?
             .ok_or_else(|| anyhow::anyhow!("Transaction not found: {digest}"))?;
 
-        let tx = &data_effects.tx.transaction;
-        let effects = &data_effects.effects;
+        let tx = data_effects
+            .signed_transaction
+            .transaction
+            .as_opt_v1()
+            .context("Unsupported transaction version")?;
+        let effects = data_effects.effects.as_v1();
 
-        let (sender, amount) = match tx {
-            Transaction::V1(v1) => {
-                let sender = v1.sender.to_string();
-                let amount = extract_transfer_amount(&v1.kind);
-                (sender, amount)
-            }
-        };
+        let sender = tx.sender.to_string();
+        let amount = extract_transfer_amount(&tx.kind);
+        let recipient = extract_transfer_recipient(&tx.kind);
 
-        let status = format!("{:?}", effects.status());
-        let gas = effects.gas_summary();
-        let net = gas.net_gas_usage();
+        let status = format!("{:?}", effects.status);
+        let net = effects.gas_cost_summary.net_gas_usage();
         let fee = u64::try_from(net).ok().filter(|&f| f > 0);
-
-        // Try to extract the recipient from the TransferObjects command
-        let recipient = match tx {
-            Transaction::V1(v1) => extract_transfer_recipient(&v1.kind),
-        };
 
         Ok(TransactionDetailsSummary {
             digest: digest.to_string(),

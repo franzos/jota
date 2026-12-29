@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
-use iota_sdk::transaction_builder::{res, Shared, TransactionBuilder};
+use iota_sdk::transaction_builder::{assigned, Shared, TransactionBuilder};
 use iota_sdk::types::{ObjectId, TypeTag};
 
 use super::types::TransferResult;
 use super::NetworkClient;
+use crate::error::sdk_error;
 use crate::signer::Signer;
 
 /// Notarization package deployed on testnet.
@@ -43,29 +44,29 @@ impl NetworkClient {
         builder
             .move_call(package_id, "notarization", "new_state_from_string")
             .arguments((message.to_string(), Option::<String>::None))
-            .name("state");
+            .assign("state");
 
         // Step 2: create a TimeLock::None via timelock::none()
         builder
             .move_call(package_id, "timelock", "none")
-            .name("lock");
+            .assign("lock");
 
         // Step 3: create the locked notarization
         builder
             .move_call(package_id, "locked_notarization", "create")
             .type_tags([string_type])
             .arguments((
-                res("state"),
+                assigned("state"),
                 description.map(|s| s.to_string()),
                 Option::<String>::None, // updatable_metadata
-                res("lock"),
+                assigned("lock"),
                 Shared(CLOCK_OBJECT_ID),
             ));
 
         let tx = builder
             .finish()
             .await
-            .context("Failed to build notarization transaction")?;
+            .map_err(|e| sdk_error(e, "Failed to build notarization transaction"))?;
         self.sign_and_execute(&tx, signer).await
     }
 }

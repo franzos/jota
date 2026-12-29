@@ -143,7 +143,6 @@ pub(crate) enum Message {
     MultisigCreateMemberLabelChanged(usize, String),
     MultisigCreateMemberKeyChanged(usize, String),
     MultisigCreateMemberWeightChanged(usize, String),
-    MultisigCreateMemberSchemeChanged(usize, String),
     MultisigCreateNextStep,
     MultisigCreatePrevStep,
     MultisigCreateConfirm,

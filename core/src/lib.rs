@@ -42,8 +42,8 @@ pub use wallet::{AccountRecord, HardwareKind, Wallet, WalletType};
 
 pub use bcs;
 pub use iota_sdk::types::{
-    Address, Ed25519PublicKey, MultisigCommittee, MultisigMember, MultisigMemberPublicKey,
-    ObjectId, Secp256k1PublicKey, Secp256r1PublicKey,
+    Address, Ed25519PublicKey, MultisigCommittee, MultisigMember, ObjectId, PublicKey,
+    Secp256k1PublicKey, Secp256r1PublicKey,
 };
 
 /// Reject wallet names containing path separators or traversal sequences.

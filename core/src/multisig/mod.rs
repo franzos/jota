@@ -12,9 +12,15 @@ pub use store::MultisigStore;
 
 use crate::wallet::Network;
 use iota_sdk::types::{
-    Address, Ed25519PublicKey, MultisigCommittee, MultisigMemberPublicKey, MultisigMemberSignature,
+    Address, Ed25519PublicKey, MultisigCommittee, MultisigMemberSignature, PublicKey,
 };
 use serde::{Deserialize, Serialize};
+
+/// Refusal of a new member's key that isn't Ed25519.
+pub const ED25519_ONLY: &str = "Only Ed25519 keys can join. Your own key is Ed25519, and once key types are mixed the network wants every member's signature, whatever the threshold.";
+
+/// Note on a committee that mixes Ed25519 with other key types.
+pub const MIXED_COMMITTEE: &str = "Mixed key types: the network only accepts transactions that every member has signed, whatever the threshold.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultisigConfig {
@@ -22,12 +28,47 @@ pub struct MultisigConfig {
     pub committee: MultisigCommittee,
     pub labels: Vec<String>,
     pub network: Network,
-    pub my_key: Option<MultisigMemberPublicKey>,
+    pub my_key: Option<PublicKey>,
 }
 
 impl MultisigConfig {
     pub fn address(&self) -> Address {
         self.committee.derive_address()
+    }
+
+    /// The config a proposal belongs to.
+    pub fn find<'a>(configs: &'a [Self], proposal: &TransactionProposal) -> Option<&'a Self> {
+        configs.iter().find(|c| {
+            c.address()
+                .to_string()
+                .eq_ignore_ascii_case(&proposal.multisig_address)
+        })
+    }
+
+    /// What's missing before `proposal` can be submitted.
+    pub fn still_needed(&self, proposal: &TransactionProposal) -> String {
+        let has_signed = |key| proposal.signatures.iter().any(|s| &s.member_key == key);
+        let (signed, missing): (Vec<_>, Vec<_>) = self
+            .committee
+            .members()
+            .iter()
+            .enumerate()
+            .partition(|(_, m)| has_signed(m.public_key()));
+        if self.committee.is_mixed_ed25519() {
+            let labels: Vec<_> = missing
+                .iter()
+                .map(|(i, _)| self.labels.get(*i).map_or("?", String::as_str))
+                .collect();
+            return format!(
+                "Every member has to sign, the key types are mixed. Missing: {}.",
+                labels.join(", ")
+            );
+        }
+        let weight: u16 = signed.iter().map(|(_, m)| u16::from(m.weight())).sum();
+        format!(
+            "Need {} more weight to meet threshold.",
+            self.committee.threshold().saturating_sub(weight)
+        )
     }
 
     /// Try to identify which committee member belongs to the local signer.
@@ -37,7 +78,7 @@ impl MultisigConfig {
             return false;
         };
         let pk = Ed25519PublicKey::new(bytes);
-        let member_pk = MultisigMemberPublicKey::Ed25519(pk);
+        let member_pk = PublicKey::Ed25519(pk);
         if self
             .committee
             .members()
@@ -66,7 +107,7 @@ pub struct TransactionProposal {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectedSignature {
-    pub member_key: MultisigMemberPublicKey,
+    pub member_key: PublicKey,
     pub signature: MultisigMemberSignature,
     pub signed_at: i64,
 }

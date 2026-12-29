@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "type": "signature",
+  "multisig_address": "0xe25c5d33761f913e674b9b9a79dbee67cae135fbac707384b58384c7f9ed2598",
+  "tx_digest": "ac81fd7e608405748c2dc26e394371e74a9e5a1fe204f0b5cf8b39b7b0d3154d",
+  "public_key": {
+    "scheme": "secp256r1",
+    "public_key": "ArBRTEwTVA8jl/VHGfMzLn7zjkKtncCLceZgzha56I0J"
+  },
+  "signature": {
+    "scheme": "secp256r1",
+    "signature": "ZAuQfox358ntQEbz/W/UO3Bk7uofy9Xg0Fgd+c8iUj8A0sk4c9xrjpyqDrrzArlT8/cr602ar+3UXUyJVsSqBA=="
+  },
+  "signed_at": "2026-05-28T20:30:00Z"
+}

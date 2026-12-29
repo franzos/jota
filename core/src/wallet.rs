@@ -430,8 +430,7 @@ impl Wallet {
 impl Drop for Wallet {
     fn drop(&mut self) {
         // WalletData.mnemonic is zeroized via Zeroizing<String>'s Drop impl.
-        // Ed25519PrivateKey wraps ed25519_dalek::SigningKey, which zeroizes its
-        // key material on drop. The Arc ensures only one copy exists; when the
+        // Ed25519PrivateKey zeroizes its key material on drop. The Arc ensures only one copy exists; when the
         // last reference is dropped the key material is zeroized.
     }
 }

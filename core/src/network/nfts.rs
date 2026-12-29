@@ -1,9 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use iota_sdk::transaction_builder::TransactionBuilder;
 use iota_sdk::types::{Address, ObjectId};
 
 use super::types::{NftSummary, TransferResult};
 use super::NetworkClient;
+use crate::error::sdk_error;
 use crate::signer::Signer;
 
 /// Max pages to fetch when listing owned objects for NFTs.
@@ -163,7 +164,7 @@ impl NetworkClient {
         let tx = builder
             .finish()
             .await
-            .context("Failed to build NFT transfer transaction")?;
+            .map_err(|e| sdk_error(e, "Failed to build NFT transfer transaction"))?;
         self.sign_and_execute(&tx, signer).await
     }
 }

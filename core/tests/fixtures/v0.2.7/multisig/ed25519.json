@@ -1,0 +1,39 @@
+{
+  "name": "ed25519",
+  "committee": {
+    "members": [
+      {
+        "public_key": {
+          "scheme": "ed25519",
+          "public_key": "YH73yZ/qsOzGzPCFx1DfbRurceMmA6aTvMZYmYers+Q="
+        },
+        "weight": 1
+      },
+      {
+        "public_key": {
+          "scheme": "ed25519",
+          "public_key": "gTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q="
+        },
+        "weight": 1
+      },
+      {
+        "public_key": {
+          "scheme": "ed25519",
+          "public_key": "7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9E="
+        },
+        "weight": 1
+      }
+    ],
+    "threshold": 2
+  },
+  "labels": [
+    "Me",
+    "Bob",
+    "Carol"
+  ],
+  "network": "testnet",
+  "my_key": {
+    "scheme": "ed25519",
+    "public_key": "YH73yZ/qsOzGzPCFx1DfbRurceMmA6aTvMZYmYers+Q="
+  }
+}

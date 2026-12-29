@@ -1,5 +1,7 @@
 //! Domain error type for wallet operations.
 
+use iota_sdk::graphql_client::GraphQLError;
+use iota_sdk::transaction_builder::TransactionBuilderError;
 use thiserror::Error;
 
 use crate::wallet_file::WalletFileError;
@@ -24,6 +26,14 @@ pub enum WalletError {
     #[error("{0}")]
     Network(String),
 
+    /// The server only accepts newer SDK versions.
+    #[error("This version of jota is too old for this network. Update jota.")]
+    OutdatedClient,
+
+    /// The submission failed in a way that doesn't tell whether the transaction was executed.
+    #[error("Transaction {digest} was submitted, but its outcome is unknown: {cause}. Check it in the explorer before sending again.")]
+    OutcomeUnknown { digest: String, cause: String },
+
     /// Storage or cache error (SQLite, file I/O).
     #[error("{0}")]
     Storage(String),
@@ -46,7 +56,31 @@ pub enum WalletError {
 
     /// Unexpected error from internal subsystems.
     #[error(transparent)]
-    Other(#[from] anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for WalletError {
+    fn from(err: anyhow::Error) -> Self {
+        err.downcast().unwrap_or_else(Self::Other)
+    }
+}
+
+/// Add `context` to an SDK error, or turn it into [`WalletError::OutdatedClient`].
+pub(crate) fn sdk_error<E, C>(err: E, context: C) -> anyhow::Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+    C: std::fmt::Display + Send + Sync + 'static,
+{
+    let source: &(dyn std::error::Error + 'static) = &err;
+    // The builder's variant is transparent, so the client error isn't in its source chain.
+    let source = match source.downcast_ref() {
+        Some(TransactionBuilderError::Client(inner)) => inner.as_ref(),
+        _ => source,
+    };
+    if let Some(GraphQLError::OutdatedClient { .. }) = source.downcast_ref() {
+        return WalletError::OutdatedClient.into();
+    }
+    anyhow::Error::new(err).context(context)
 }
 
 /// Alias for `std::result::Result<T, WalletError>`.

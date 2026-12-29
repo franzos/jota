@@ -1,3 +1,23 @@
+## [0.2.8] - 2026-12-29
+
+### Changed
+- IOTA SDK 3.2, building from source requires Rust 1.90
+- New multisigs only accept Ed25519 keys
+- Mixed multisigs need every member's signature before submitting
+- Lost or failed submissions show the digest and an unknown outcome
+- Networks that need a newer jota say so
+- Requests time out after 90 seconds
+
+### Fixed
+- Transaction history failing for smart accounts
+- Sending or sweeping tokens held in several coins
+- Signing with more than 15 coins
+- Tokens and stakes beyond the first 20 missing
+- Ledger: staking failed
+- Ledger: token transfers and unstaking always needed blind signing
+- Multisig proposals submitted again after a timeout
+- Known vulnerabilities in TLS, SQLite and other dependencies
+
 ## [0.2.7] - 2026-06-25
 
 ### Changed

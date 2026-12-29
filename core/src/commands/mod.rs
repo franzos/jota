@@ -5,7 +5,7 @@ mod parse;
 
 pub use help::help_text;
 
-use iota_sdk::types::{Digest, ObjectId};
+use iota_sdk::types::{ObjectId, TransactionDigest};
 
 use crate::display;
 
@@ -94,7 +94,7 @@ pub enum Command {
     /// Show transaction history: show_transfers [in|out|all]
     ShowTransfers { filter: TransactionFilter },
     /// Look up a transaction by digest: show_transfer <digest>
-    ShowTransfer { digest: Digest },
+    ShowTransfer { digest: TransactionDigest },
     /// Request faucet tokens (testnet/devnet only)
     Faucet,
     /// Stake IOTA to a validator: stake <validator_address|name.iota> <amount>

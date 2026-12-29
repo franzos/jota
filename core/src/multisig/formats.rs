@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use base64ct::{Base64, Encoding};
 use iota_sdk::types::{
-    MultisigCommittee, MultisigMember, MultisigMemberPublicKey, MultisigMemberSignature,
+    MultisigCommittee, MultisigError, MultisigMember, MultisigMemberSignature, PublicKey,
     Transaction,
 };
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// A member entry in the shareable file format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemberEntry {
-    pub public_key: MultisigMemberPublicKey,
+    pub public_key: PublicKey,
     pub weight: u8,
     pub label: String,
 }
@@ -46,11 +46,10 @@ impl MultisigFile {
                 self.network
             );
         }
-        let committee = self.to_committee()?;
-        if !committee.is_valid() {
-            bail!("Invalid multisig committee: check member weights and threshold.");
+        match self.to_committee()?.validate() {
+            Ok(()) | Err(MultisigError::MixedEd25519Committee) => Ok(()),
+            Err(e) => bail!("Invalid multisig committee: {e}."),
         }
-        Ok(())
     }
 
     /// Construct a `MultisigCommittee` from the member entries.
@@ -63,14 +62,14 @@ impl MultisigFile {
             .iter()
             .map(|m| MultisigMember::new(m.public_key.clone(), m.weight))
             .collect();
-        Ok(MultisigCommittee::new(members, self.threshold))
+        Ok(MultisigCommittee::new_unchecked(members, self.threshold))
     }
 }
 
 /// Signature entry within a proposal file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignatureEntry {
-    pub public_key: MultisigMemberPublicKey,
+    pub public_key: PublicKey,
     pub signature: MultisigMemberSignature,
     pub signed_at: String,
 }
@@ -119,9 +118,10 @@ impl ProposalFile {
             Base64::decode_vec(&self.tx_bytes).context("Invalid base64 in proposal tx_bytes")?;
         let tx: Transaction =
             bcs::from_bytes(&bytes).context("Failed to BCS-deserialize transaction")?;
-        let sender = match &tx {
-            Transaction::V1(v1) => v1.sender,
-        };
+        let sender = tx
+            .as_opt_v1()
+            .context("Unsupported transaction version")?
+            .sender;
         let committee = self.multisig.to_committee()?;
         let expected_sender = committee.derive_address();
         if sender != expected_sender {
@@ -143,7 +143,7 @@ pub struct SignatureFile {
     pub file_type: String,
     pub multisig_address: String,
     pub tx_digest: String,
-    pub public_key: MultisigMemberPublicKey,
+    pub public_key: PublicKey,
     pub signature: MultisigMemberSignature,
     pub signed_at: String,
 }

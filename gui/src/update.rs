@@ -8,13 +8,14 @@ use iced::widget::qr_code;
 use iced::Task;
 use jota_core::cache::TransactionCache;
 use jota_core::display::{parse_iota_amount, parse_token_amount};
+use jota_core::multisig::{update_proposal_status, MultisigConfig, MIXED_COMMITTEE};
 use jota_core::network::{
     CoinMeta, NetworkClient, NftSummary, StakedIotaSummary, TokenBalance, TransactionFilter,
     ValidatorSummary,
 };
 use jota_core::service::WalletService;
 use jota_core::wallet::{Network, NetworkConfig, Wallet};
-use jota_core::{list_wallets, validate_wallet_name, Contact, ContactStore};
+use jota_core::{list_wallets, validate_wallet_name, Contact, ContactStore, WalletError};
 use jota_core::{verify_message, ObjectId, Recipient, SignedMessage};
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
@@ -1366,29 +1367,35 @@ impl App {
                     return Task::none();
                 };
                 self.loading += 1;
+                self.error_message = None;
+                self.success_message = None;
                 let service = info.service.clone();
                 let configs = self.multisig_configs.clone();
 
                 Task::perform(
                     async move {
+                        use anyhow::Context;
+
                         let store = jota_core::multisig::MultisigStore::open()?;
                         let mut proposal = store.find_proposal_by_prefix(&digest)?;
-                        let config = configs
-                            .iter()
-                            .find(|c| {
-                                c.address().to_string().to_lowercase()
-                                    == proposal.multisig_address.to_lowercase()
-                            })
-                            .ok_or_else(|| {
+                        let config =
+                            MultisigConfig::find(&configs, &proposal).ok_or_else(|| {
                                 anyhow::anyhow!("No multisig config found for this proposal")
                             })?;
                         let result = jota_core::multisig::aggregate_and_submit(
                             service.network(),
-                            &config.committee,
+                            config,
                             &mut proposal,
                         )
-                        .await?;
-                        store.save_proposal(&proposal)?;
+                        .await;
+                        let saved = store.save_proposal(&proposal);
+                        let result = result?;
+                        saved.with_context(|| {
+                            format!(
+                                "Transaction {} was executed, but the proposal couldn't be saved",
+                                result.digest
+                            )
+                        })?;
                         Ok(format!("Submitted! Digest: {}", result.digest))
                     },
                     |r: Result<String, anyhow::Error>| {
@@ -1400,13 +1407,10 @@ impl App {
             Message::MultisigSubmitCompleted(result) => {
                 self.loading = self.loading.saturating_sub(1);
                 match result {
-                    Ok(msg) => {
-                        self.success_message = Some(msg);
-                        return self.load_multisig();
-                    }
+                    Ok(msg) => self.success_message = Some(msg),
                     Err(e) => self.error_message = Some(e),
                 }
-                Task::none()
+                self.load_multisig()
             }
 
             Message::MultisigCancelProposal(digest) => {
@@ -1504,7 +1508,11 @@ impl App {
                         }
                         let store = jota_core::multisig::MultisigStore::open()?;
                         store.save_config(&config)?;
-                        Ok(format!("Imported: {name}"))
+                        let mut message = format!("Imported: {name}");
+                        if config.committee.is_mixed_ed25519() {
+                            message.push_str(&format!("\nWarning: {MIXED_COMMITTEE}"));
+                        }
+                        Ok(message)
                     },
                     |r: Result<String, anyhow::Error>| {
                         Message::MultisigImportCompleted(r.map_err(|e| e.to_string()))
@@ -1595,13 +1603,6 @@ impl App {
                 Task::none()
             }
 
-            Message::MultisigCreateMemberSchemeChanged(idx, v) => {
-                if let Some(m) = self.multisig_create_members.get_mut(idx) {
-                    m.scheme = v;
-                }
-                Task::none()
-            }
-
             Message::MultisigCreateNextStep => {
                 self.multisig_create_error = None;
 
@@ -1650,7 +1651,6 @@ impl App {
                                 label: String::new(),
                                 public_key: String::new(),
                                 weight: "1".to_string(),
-                                scheme: String::new(),
                             }
                         });
                         self.multisig_create_members.truncate(remote_count);
@@ -1674,10 +1674,18 @@ impl App {
                                 return Task::none();
                             }
                             match base64ct::Base64::decode_vec(pk_str) {
-                                Ok(bytes) if bytes.len() == 32 || bytes.len() == 33 => {}
+                                Ok(bytes) if bytes.len() == 32 => {}
+                                Ok(bytes) if bytes.len() == 33 => {
+                                    self.multisig_create_error = Some(format!(
+                                        "Participant {}: {}",
+                                        i + 2,
+                                        jota_core::multisig::ED25519_ONLY
+                                    ));
+                                    return Task::none();
+                                }
                                 _ => {
                                     self.multisig_create_error = Some(format!(
-                                        "Invalid public key for participant {}. Provide base64-encoded key (32 or 33 bytes).",
+                                        "Invalid public key for participant {}. Provide a base64-encoded Ed25519 key (32 bytes).",
                                         i + 2
                                     ));
                                     return Task::none();
@@ -1733,12 +1741,11 @@ impl App {
                         use anyhow::Context;
                         use base64ct::{Base64, Encoding};
                         use jota_core::{
-                            Ed25519PublicKey, MultisigCommittee, MultisigMember,
-                            MultisigMemberPublicKey, Secp256k1PublicKey,
+                            Ed25519PublicKey, MultisigCommittee, MultisigMember, PublicKey,
                         };
 
                         let pk_bytes = service.signer().public_key_bytes()?;
-                        let local_pk = MultisigMemberPublicKey::Ed25519(Ed25519PublicKey::new(
+                        let local_pk = PublicKey::Ed25519(Ed25519PublicKey::new(
                             pk_bytes
                                 .as_slice()
                                 .try_into()
@@ -1751,38 +1758,17 @@ impl App {
                         for m in &members_data {
                             let decoded = Base64::decode_vec(m.public_key.trim())
                                 .context("Invalid base64 public key")?;
-                            let pk = match decoded.len() {
-                                32 => MultisigMemberPublicKey::Ed25519(Ed25519PublicKey::new(
-                                    decoded.try_into().unwrap(),
-                                )),
-                                33 => match m.scheme.to_lowercase().as_str() {
-                                    "secp256r1" | "r1" => MultisigMemberPublicKey::Secp256r1(
-                                        jota_core::Secp256r1PublicKey::new(
-                                            decoded.try_into().unwrap(),
-                                        ),
-                                    ),
-                                    _ => MultisigMemberPublicKey::Secp256k1(
-                                        Secp256k1PublicKey::new(decoded.try_into().unwrap()),
-                                    ),
-                                },
-                                _ => {
-                                    anyhow::bail!(
-                                        "Invalid public key length for '{}'. Expected 32 (Ed25519) or 33 (Secp256k1/r1) bytes.",
-                                        m.label
-                                    );
-                                }
-                            };
+                            let pk = decoded.as_slice().try_into().with_context(|| {
+                                format!("'{}' doesn't have an Ed25519 key", m.label)
+                            })?;
+                            let pk = PublicKey::Ed25519(Ed25519PublicKey::new(pk));
                             let w: u8 = m.weight.trim().parse().unwrap_or(1);
                             members.push(MultisigMember::new(pk, w));
                             labels.push(m.label.trim().to_string());
                         }
 
-                        let committee = MultisigCommittee::new(members, threshold);
-                        if !committee.is_valid() {
-                            anyhow::bail!(
-                                "Invalid committee: check that total weight >= threshold and no duplicate keys."
-                            );
-                        }
+                        let committee = MultisigCommittee::new(members, threshold)
+                            .map_err(|e| anyhow::anyhow!("Invalid committee: {e}."))?;
 
                         let addr = committee.derive_address();
                         let config = jota_core::multisig::MultisigConfig {
@@ -2103,12 +2089,7 @@ impl App {
 
                         let store = jota_core::multisig::MultisigStore::open()?;
                         let proposal = store.find_proposal_by_prefix(&digest)?;
-                        let config = configs
-                            .iter()
-                            .find(|c| {
-                                c.address().to_string().to_lowercase()
-                                    == proposal.multisig_address.to_lowercase()
-                            })
+                        let config = MultisigConfig::find(&configs, &proposal)
                             .ok_or_else(|| anyhow::anyhow!("No config found for this proposal"))?;
                         let network_name = service.network_name().to_string();
 
@@ -2259,14 +2240,13 @@ impl App {
 
                         // Verify we're a member of this committee
                         let pk_bytes = service.signer().public_key_bytes()?;
-                        let local_pk = jota_core::MultisigMemberPublicKey::Ed25519(
-                            jota_core::Ed25519PublicKey::new(
+                        let local_pk =
+                            jota_core::PublicKey::Ed25519(jota_core::Ed25519PublicKey::new(
                                 pk_bytes
                                     .as_slice()
                                     .try_into()
                                     .map_err(|_| anyhow::anyhow!("Invalid public key length"))?,
-                            ),
-                        );
+                            ));
                         if !prop_file
                             .multisig
                             .members
@@ -2404,12 +2384,7 @@ impl App {
 
                         let store = MultisigStore::open()?;
                         let mut proposal = store.find_proposal_by_prefix(&digest)?;
-                        let config = configs
-                            .iter()
-                            .find(|c| {
-                                c.address().to_string().to_lowercase()
-                                    == proposal.multisig_address.to_lowercase()
-                            })
+                        let config = MultisigConfig::find(&configs, &proposal)
                             .ok_or_else(|| anyhow::anyhow!("No config found for this proposal"))?;
 
                         // Try parsing as SignatureFile first
@@ -2935,6 +2910,7 @@ impl App {
                     Some(a) => a,
                     None => return Task::none(),
                 };
+                self.error_message = None;
                 let Some(info) = &self.wallet_info else {
                     self.send_native_response(NativeResponse::err(
                         approval.request_id,
@@ -3013,7 +2989,11 @@ impl App {
                         Ok((id, val)) => Message::NativeSignCompleted(Ok((id, val))),
                         Err(e) => Message::NativeSignCompleted(Err((
                             request_id_err,
-                            "SIGNING_FAILED".into(),
+                            match e.downcast_ref() {
+                                Some(WalletError::OutcomeUnknown { .. }) => "OUTCOME_UNKNOWN",
+                                _ => "SIGNING_FAILED",
+                            }
+                            .into(),
                             e.to_string(),
                         ))),
                     },
@@ -3037,6 +3017,7 @@ impl App {
                         self.send_native_response(NativeResponse::ok(id, value));
                     }
                     Err((id, code, message)) => {
+                        self.error_message = Some(message.clone());
                         self.send_native_response(NativeResponse::err(id, code, message));
                     }
                 }
@@ -3356,13 +3337,7 @@ impl App {
             Task::perform(
                 async move {
                     let balances = svc3.network().get_token_balances(&addr).await?;
-                    let futs: Vec<_> = balances
-                        .iter()
-                        .filter(|b| b.coin_type != "0x2::iota::IOTA")
-                        .map(|b| svc3.resolve_coin_type(&b.coin_type))
-                        .collect();
-                    let results = iced::futures::future::join_all(futs).await;
-                    let meta: Vec<_> = results.into_iter().filter_map(|r| r.ok()).collect();
+                    let meta = svc3.token_metadata(&balances).await;
                     Ok((balances, meta))
                 },
                 |r: Result<(Vec<TokenBalance>, Vec<CoinMeta>), anyhow::Error>| {
@@ -3450,7 +3425,12 @@ impl App {
             async move {
                 let store = jota_core::multisig::MultisigStore::open()?;
                 let configs = store.list_configs()?;
-                let proposals = store.list_proposals()?;
+                let mut proposals = store.list_proposals()?;
+                for proposal in &mut proposals {
+                    if let Some(config) = MultisigConfig::find(&configs, proposal) {
+                        update_proposal_status(&config.committee, proposal);
+                    }
+                }
                 Ok((configs, proposals))
             },
             |r: Result<

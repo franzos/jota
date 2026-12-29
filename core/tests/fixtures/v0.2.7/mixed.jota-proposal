@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "type": "proposal",
+  "network": "testnet",
+  "multisig": {
+    "version": 1,
+    "type": "multisig-address",
+    "network": "testnet",
+    "members": [
+      {
+        "public_key": {
+          "scheme": "ed25519",
+          "public_key": "YH73yZ/qsOzGzPCFx1DfbRurceMmA6aTvMZYmYers+Q="
+        },
+        "weight": 1,
+        "label": "Me"
+      },
+      {
+        "public_key": {
+          "scheme": "secp256k1",
+          "public_key": "A0Ynea1KrTlRRhR1GnEIXy8Q4celk+TgMO+1uHIc5VsL"
+        },
+        "weight": 1,
+        "label": "Dave"
+      },
+      {
+        "public_key": {
+          "scheme": "secp256r1",
+          "public_key": "ArBRTEwTVA8jl/VHGfMzLn7zjkKtncCLceZgzha56I0J"
+        },
+        "weight": 1,
+        "label": "Erin"
+      }
+    ],
+    "threshold": 2
+  },
+  "tx_bytes": "AAACACAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAAIgLLmDgAAAAACAgABAQEAAQEDAAAAAAEAAOJcXTN2H5E+Z0ubmnnb7mfK4TX7rHBzhLWDhMf57SWYAgEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB6QMAAAAAAAAgAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAuoDAAAAAAAAIAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD4lxdM3YfkT5nS5uaedvuZ8rhNfuscHOEtYOEx/ntJZjoAwAAAAAAAEBLTAAAAAAAAA==",
+  "proposer": "Me",
+  "created_at": "2026-05-28T20:26:40Z",
+  "signatures": [
+    {
+      "public_key": {
+        "scheme": "ed25519",
+        "public_key": "YH73yZ/qsOzGzPCFx1DfbRurceMmA6aTvMZYmYers+Q="
+      },
+      "signature": {
+        "scheme": "ed25519",
+        "signature": "mfJwNxthec2pBASsBTDnmtog4ew4bSEvpMRdWDBEQZ4QakRDo0FRteCa0z0Y0JuILYBtrham08bhKLglSaMzAg=="
+      },
+      "signed_at": "2026-05-28T20:28:20Z"
+    },
+    {
+      "public_key": {
+        "scheme": "secp256k1",
+        "public_key": "A0Ynea1KrTlRRhR1GnEIXy8Q4celk+TgMO+1uHIc5VsL"
+      },
+      "signature": {
+        "scheme": "secp256k1",
+        "signature": "92Hn8dapDivaj6/39wXmv0vOci4VECBGQcLCF5DMDDgmH1+6CtNykpSDCOY1OMM8ebi5NEOoNN+VPcOh0ynWhw=="
+      },
+      "signed_at": "2026-05-28T20:28:20Z"
+    }
+  ]
+}

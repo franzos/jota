@@ -1,10 +1,10 @@
 /// Ledger hardware wallet signer — implements `Signer` using a connected Ledger device.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use base64ct::{Base64, Encoding};
 use iota_sdk::types::{
     Address, Ed25519PublicKey, Object, SimpleSignature, Transaction, UserSignature,
 };
-use ledger_iota::{Bip32Path, DeviceStatus, LedgerError, LedgerIota, TransportType};
+use ledger_iota::{Bip32Path, DeviceStatus, LedgerError, LedgerIota, ObjectData, TransportType};
 
 use crate::signer::{SignedMessage, Signer};
 
@@ -104,6 +104,14 @@ pub fn connect_with_verification(path: Bip32Path) -> Result<LedgerSigner> {
     Ok(signer)
 }
 
+/// The objects the device can display. The rest, such as NFTs, needs blind signing.
+fn displayable_objects(objects: &[Object]) -> Vec<ObjectData> {
+    objects
+        .iter()
+        .filter_map(|object| ObjectData::try_from(object.clone()).ok())
+        .collect()
+}
+
 impl Signer for LedgerSigner {
     fn sign_transaction(&self, tx: &Transaction, objects: &[Object]) -> Result<UserSignature> {
         // Prepend the intent prefix [0, 0, 0] (TransactionData intent).
@@ -111,13 +119,7 @@ impl Signer for LedgerSigner {
         let mut bcs_bytes = vec![0x00, 0x00, 0x00];
         bcs_bytes.extend_from_slice(&tx.to_bcs());
 
-        let ledger_objects: Vec<ledger_iota::ObjectData> = objects
-            .iter()
-            .cloned()
-            .map(ledger_iota::ObjectData::try_from)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| anyhow::anyhow!(e))
-            .context("Cannot prepare object data for Ledger clear signing")?;
+        let ledger_objects = displayable_objects(objects);
 
         let obj_ref = if ledger_objects.is_empty() {
             None
@@ -172,5 +174,39 @@ impl Signer for LedgerSigner {
 
     fn reconnect(&self) -> Result<()> {
         self.ledger.reconnect().map_err(ledger_error_to_anyhow)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iota_sdk::types::{
+        MoveObjectType, MoveStruct, ObjectData as SdkObjectData, Owner, TransactionDigest, Version,
+    };
+
+    const GAS_COIN: &str = "AAGKHNMPAAAAACgDaAfgxN4/6/V99v2PS8HvKIdOEs+u3RFdfILrUOFXLwDh9QUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIDmjTrVBsgV5zhOgUZL/KpreC7HRjkXMrrV26+f4YOsDsPUOAAAAAAA=";
+    const SYSTEM_STATE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwtpb3RhX3N5c3RlbQ9Jb3RhU3lzdGVtU3RhdGUAgu/xSwAAAAAoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAUCAAAAAAAAAAIBAAAAAAAAACD17KX27Jl4xsc1oT2iQ3o7OdXmY1IFNl0JQmzmjapYEaAIFgAAAAAA";
+
+    #[test]
+    fn only_displayable_objects_go_to_the_device() {
+        let nft = MoveStruct::new(
+            MoveObjectType::new("0xa::nft::Nft".parse().unwrap()),
+            Version::from(1),
+            vec![1; 40],
+        );
+        let nft = Object::new(
+            SdkObjectData::Struct(nft.unwrap()),
+            Owner::Address(Address::ZERO),
+            TransactionDigest::new([0; 32]),
+            0,
+        );
+        let gas_coin = Object::from_base64(GAS_COIN).unwrap();
+        let system_state = Object::from_base64(SYSTEM_STATE).unwrap();
+
+        assert_eq!(
+            displayable_objects(&[nft.clone(), system_state.clone()]).len(),
+            0
+        );
+        assert_eq!(displayable_objects(&[gas_coin, system_state, nft]).len(), 1);
     }
 }

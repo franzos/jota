@@ -157,7 +157,7 @@ Amounts are in IOTA (e.g. `1.5` for 1.5 IOTA). Tab completion is available in th
 
 ### Multi-signature
 
-IOTA's native multi-sig uses a weighted threshold scheme: each signer has a public key with a weight, and the address has a threshold. A transaction is valid when collected signatures' weights meet or exceed the threshold. Up to 10 participants per address, with mixed key schemes (Ed25519, Secp256k1, Secp256r1).
+IOTA's native multi-sig uses a weighted threshold scheme: each signer has a public key with a weight, and the address has a threshold. A transaction is valid when collected signatures' weights meet or exceed the threshold. Up to 10 participants per address. jota creates Ed25519 committees; committees with only Secp256k1 and Secp256r1 members can be imported. A committee that mixes Ed25519 with the other two can be imported too, but the network only accepts its transactions when every member has signed.
 
 Participants share public keys and proposals via self-contained JSON files (`.jota-multisig`, `.jota-proposal`, `.jota-sig`) — no server required. Transaction contents are always decoded from the raw bytes, never from advisory metadata.
 

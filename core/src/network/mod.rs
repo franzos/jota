@@ -4,20 +4,28 @@ mod names;
 mod nfts;
 mod notarize;
 mod staking;
+#[cfg(test)]
+pub(crate) mod test_server;
 pub(crate) mod transfer;
 mod types;
 
 pub use notarize::TESTNET_NOTARIZATION_PACKAGE;
 pub use types::*;
 
-use anyhow::{bail, Context, Result};
-use iota_sdk::graphql_client::Client;
-use iota_sdk::types::Address;
+use std::time::Duration;
 
+use anyhow::{bail, Context, Result};
+use iota_sdk::graphql_client::GraphQLClient;
+use iota_sdk::types::{Address, StructTag};
+
+use crate::error::sdk_error;
 use crate::wallet::{Network, NetworkConfig};
 
+/// Longer than the 74 s the server allows itself for a submission.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
 pub struct NetworkClient {
-    pub(super) client: Client,
+    pub(super) client: GraphQLClient,
     pub(super) network: Network,
     pub(super) node_url: String,
 }
@@ -43,7 +51,7 @@ fn validate_node_url(url: &str, allow_insecure: bool, network: Network) -> Resul
 
 impl NetworkClient {
     /// Public accessor for the underlying GraphQL client.
-    pub fn client(&self) -> &Client {
+    pub fn client(&self) -> &GraphQLClient {
         &self.client
     }
 
@@ -53,8 +61,7 @@ impl NetworkClient {
         query: serde_json::Value,
         error_context: &'static str,
     ) -> Result<serde_json::Value> {
-        let response = self
-            .client
+        self.client
             .run_query_from_json(
                 query
                     .as_object()
@@ -62,8 +69,48 @@ impl NetworkClient {
                     .clone(),
             )
             .await
-            .context(error_context)?;
-        response.data.context("No data in GraphQL response")
+            .map_err(|e| sdk_error(e, error_context))
+    }
+
+    /// All nodes of one of an address's connections, such as `balances`.
+    async fn query_all_nodes(
+        &self,
+        address: &Address,
+        connection: &str,
+        fields: &str,
+        error_context: &'static str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let query = format!(
+            "query ($owner: IotaAddress!, $after: String) {{ \
+                address(address: $owner) {{ \
+                    {connection}(first: 50, after: $after) {{ \
+                        pageInfo {{ hasNextPage endCursor }} \
+                        nodes {{ {fields} }} \
+                    }} \
+                }} \
+            }}"
+        );
+        let mut all = Vec::new();
+        let mut after = serde_json::Value::Null;
+        loop {
+            let request = serde_json::json!({
+                "query": query,
+                "variables": { "owner": address.to_string(), "after": after },
+            });
+            let mut data = self.execute_query(request, error_context).await?;
+            let page = &mut data["address"][connection];
+            if let serde_json::Value::Array(nodes) = page["nodes"].take() {
+                all.extend(nodes);
+            }
+            if page["pageInfo"]["hasNextPage"] != true {
+                return Ok(all);
+            }
+            let next = page["pageInfo"]["endCursor"].take();
+            if next.is_null() || next == after {
+                bail!("{error_context}: the server repeats a page");
+            }
+            after = next;
+        }
     }
 
     pub fn network_name(&self) -> &'static str {
@@ -76,44 +123,36 @@ impl NetworkClient {
     }
 
     pub fn new(config: &NetworkConfig, allow_insecure: bool) -> Result<Self> {
-        let (client, node_url) = match &config.network {
-            Network::Testnet => (
-                Client::new_testnet(),
-                "https://graphql.testnet.iota.cafe".to_string(),
-            ),
-            Network::Mainnet => (
-                Client::new_mainnet(),
-                "https://graphql.mainnet.iota.cafe".to_string(),
-            ),
-            Network::Devnet => (
-                Client::new_devnet(),
-                "https://graphql.devnet.iota.cafe".to_string(),
-            ),
+        let node_url = match &config.network {
+            Network::Testnet => "https://graphql.testnet.iota.cafe",
+            Network::Mainnet => "https://graphql.mainnet.iota.cafe",
+            Network::Devnet => "https://graphql.devnet.iota.cafe",
             Network::Custom => {
                 let url = config
                     .custom_url
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("Custom network requires a node URL"))?;
                 validate_node_url(url, allow_insecure, config.network)?;
-                let c = Client::new(url).context("Failed to create client with custom URL")?;
-                (c, url.clone())
+                url
             }
         };
-
-        Ok(Self {
-            client,
-            network: config.network,
-            node_url,
-        })
+        Self::connect(node_url, config.network, REQUEST_TIMEOUT)
     }
 
     /// Create a client pointed at an arbitrary GraphQL endpoint.
     pub fn new_custom(url: &str, allow_insecure: bool) -> Result<Self> {
         validate_node_url(url, allow_insecure, Network::Custom)?;
-        let client = Client::new(url).context("Failed to create client with custom URL")?;
+        Self::connect(url, Network::Custom, REQUEST_TIMEOUT)
+    }
+
+    pub(crate) fn connect(url: &str, network: Network, timeout: Duration) -> Result<Self> {
+        let client = GraphQLClient::builder(url)
+            .timeout(timeout)
+            .build()
+            .map_err(|e| sdk_error(e, "Failed to create network client"))?;
         Ok(Self {
             client,
-            network: Network::Custom,
+            network,
             node_url: url.to_string(),
         })
     }
@@ -122,9 +161,9 @@ impl NetworkClient {
     pub async fn balance(&self, address: &Address) -> Result<u64> {
         let balance = self
             .client
-            .balance(*address, None)
+            .balance(*address)
             .await
-            .context("Failed to query balance")?;
+            .map_err(|e| sdk_error(e, "Failed to query balance"))?;
         Ok(balance.unwrap_or(0))
     }
 
@@ -145,36 +184,17 @@ impl NetworkClient {
 
     /// Query all coin type balances for an address.
     pub async fn get_token_balances(&self, address: &Address) -> Result<Vec<TokenBalance>> {
-        let query = serde_json::json!({
-            "query": r#"query ($owner: IotaAddress!) {
-                address(address: $owner) {
-                    balances {
-                        nodes {
-                            coinType { repr }
-                            coinObjectCount
-                            totalBalance
-                        }
-                    }
-                }
-            }"#,
-            "variables": {
-                "owner": address.to_string()
-            }
-        });
-
-        let data = self
-            .execute_query(query, "Failed to query token balances")
+        let nodes = self
+            .query_all_nodes(
+                address,
+                "balances",
+                "coinType { repr } coinObjectCount totalBalance",
+                "Failed to query token balances",
+            )
             .await?;
-        let nodes = data
-            .get("address")
-            .and_then(|a| a.get("balances"))
-            .and_then(|b| b.get("nodes"))
-            .and_then(|n| n.as_array())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
 
         let mut balances = Vec::new();
-        for node in nodes {
+        for node in &nodes {
             let coin_type = node
                 .get("coinType")
                 .and_then(|v| v.get("repr"))
@@ -203,11 +223,14 @@ impl NetworkClient {
 
     /// Query coin metadata for a given coin type string (e.g. "0x2::iota::IOTA").
     pub async fn coin_metadata(&self, coin_type: &str) -> Result<CoinMeta> {
+        let struct_tag: StructTag = coin_type
+            .parse()
+            .with_context(|| format!("Invalid coin type '{coin_type}'"))?;
         let meta = self
             .client
-            .coin_metadata(coin_type)
+            .coin_metadata(struct_tag)
             .await
-            .context("Failed to query coin metadata")?
+            .map_err(|e| sdk_error(e, "Failed to query coin metadata"))?
             .ok_or_else(|| anyhow::anyhow!("No metadata found for coin type '{coin_type}'"))?;
 
         let decimals = meta.decimals.unwrap_or(0);
@@ -223,35 +246,13 @@ impl NetworkClient {
         })
     }
 
-    /// Query coin object IDs owned by an address for a specific coin type.
-    pub async fn get_coins(
-        &self,
-        address: &Address,
-        coin_type: &str,
-    ) -> Result<Vec<iota_sdk::types::ObjectId>> {
-        use iota_sdk::graphql_client::pagination::PaginationFilter;
-        use iota_sdk::types::StructTag;
-
-        let struct_tag: StructTag = coin_type
-            .parse()
-            .with_context(|| format!("Invalid coin type '{coin_type}'"))?;
-
-        let page = self
-            .client
-            .coins(*address, struct_tag, PaginationFilter::default())
-            .await
-            .context("Failed to query coins")?;
-
-        Ok(page.data().iter().map(|c| *c.id()).collect())
-    }
-
     /// Query network status: current epoch, gas price, and node URL.
     pub async fn status(&self) -> Result<NetworkStatus> {
         let epoch = self
             .client
-            .epoch(None)
+            .epoch()
             .await
-            .context("Failed to query epoch")?
+            .map_err(|e| sdk_error(e, "Failed to query epoch"))?
             .context("No epoch data available")?;
 
         let epoch_id = epoch.epoch_id;
@@ -272,7 +273,63 @@ impl NetworkClient {
 
 #[cfg(test)]
 mod tests {
+    use super::test_server::{serve, Reply};
     use super::*;
+
+    fn balances_page(symbols: &[&str], next: Option<&str>) -> Reply {
+        let nodes: Vec<_> = symbols
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "coinType": { "repr": format!("0x1::t::{s}") },
+                    "coinObjectCount": 1,
+                    "totalBalance": "5",
+                })
+            })
+            .collect();
+        Reply::json(serde_json::json!({ "data": { "address": { "balances": {
+            "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next },
+            "nodes": nodes,
+        }}}}))
+    }
+
+    #[tokio::test]
+    async fn token_balances_follow_every_page() {
+        let url = serve(|request| match request["variables"]["after"].as_str() {
+            None => balances_page(&["A", "B"], Some("one")),
+            Some("one") => balances_page(&["C"], Some("two")),
+            _ => balances_page(&["D"], None),
+        })
+        .await;
+        let network = NetworkClient::new_custom(&url, true).unwrap();
+        let types: Vec<_> = network
+            .get_token_balances(&Address::ZERO)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| b.coin_type)
+            .collect();
+        assert_eq!(types, ["0x1::t::A", "0x1::t::B", "0x1::t::C", "0x1::t::D"]);
+    }
+
+    #[tokio::test]
+    async fn repeated_or_missing_cursor_is_an_error() {
+        for cursor in [Some("same"), None] {
+            let url = serve(move |_| {
+                Reply::json(serde_json::json!({ "data": { "address": { "balances": {
+                    "pageInfo": { "hasNextPage": true, "endCursor": cursor },
+                    "nodes": [],
+                }}}}))
+            })
+            .await;
+            let network = NetworkClient::new_custom(&url, true).unwrap();
+            let err = network
+                .get_token_balances(&Address::ZERO)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("repeats a page"), "{err}");
+        }
+    }
 
     #[test]
     fn custom_network_without_url_fails() {
