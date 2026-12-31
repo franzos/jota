@@ -3881,7 +3881,7 @@ dependencies = [
 
 [[package]]
 name = "jota"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "base64ct",
@@ -3898,7 +3898,7 @@ dependencies = [
 
 [[package]]
 name = "jota-core"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3923,7 +3923,7 @@ dependencies = [
 
 [[package]]
 name = "jota-gui"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "arboard",

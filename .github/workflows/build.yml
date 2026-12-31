@@ -3,7 +3,6 @@ name: Build
 on:
   push:
     branches: [master]
-    tags: ["v*"]
   pull_request:
     branches: [master]
 
@@ -38,7 +37,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -62,23 +61,3 @@ jobs:
         with:
           name: jota-${{ matrix.target }}
           path: jota-${{ matrix.target }}.tar.gz
-
-  release:
-    name: Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [rust, extension]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-      - name: Create release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            artifacts/jota-x86_64-unknown-linux-gnu/*.tar.gz
-            artifacts/jota-aarch64-apple-darwin/*.tar.gz
-            artifacts/jota-x86_64-apple-darwin/*.tar.gz
-            artifacts/jota-extension/*.zip

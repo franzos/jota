@@ -1,3 +1,9 @@
+## [0.2.10] - 2026-12-31
+
+### Fixed
+- Linux GUI and packages failing on Debian 13 and Ubuntu 24.04
+- Release checksums not matching the archives
+
 ## [0.2.9] - 2026-12-29
 
 ### Fixed

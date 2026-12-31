@@ -18,7 +18,8 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            # The oldest glibc the packages run on is the one of this image.
+            os: ubuntu-24.04
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -119,7 +120,7 @@ jobs:
             jota-gui-${{ matrix.target }}.dmg.sha256
 
   deb:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -144,7 +145,7 @@ jobs:
           path: target/debian/*.deb
 
   rpm:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -168,8 +169,32 @@ jobs:
           name: jota-rpm
           path: target/generate-rpm/*.rpm
 
+  extension:
+    name: Build Browser Extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        working-directory: extension
+        run: npm ci
+      - name: Build
+        working-directory: extension
+        run: node build.mjs
+      - name: Package extension
+        run: |
+          cd extension
+          zip -r ../jota-extension.zip \
+            manifest.json popup.html popup.js icons/ dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jota-extension
+          path: jota-extension.zip
+
   release:
-    needs: [build, deb, rpm]
+    needs: [build, deb, rpm, extension]
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
@@ -191,3 +216,4 @@ jobs:
             jota-gui-*.dmg.sha256
             *.deb
             *.rpm
+            jota-extension.zip
